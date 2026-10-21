@@ -1,7 +1,7 @@
 """Motore turni con OR-Tools CP-SAT. FISSO: tutto ciò che cambia arriva dall'API.
 
 Ingresso: persone e disponibilità, fabbisogno (regole con date di validità +
-eccezioni per data), turni esistenti (confermati, congelati, proposti) e le
+eccezioni per data), turni esistenti e le
 REGOLE come codice Python (vibecoding del titolare e dei dipendenti), eseguite
 in sandbox con la libreria di _RuleApi (documentata nel README).
 
@@ -69,7 +69,6 @@ RELAXED_HARD_WEIGHT = 100_000
 EMPLOYEE_MAX_WEIGHT = 50
 MAX_INT = 10_000_000
 DAY = 24 * 60
-AT_RISK = ("frozen", "proposed")
 
 
 def _norm(s: str) -> str:
@@ -114,7 +113,6 @@ class _Shift:
     pinned: Optional[str]
     fixed: bool
     priority: int
-    status: str
     ref: Optional[str]
     category: str
 
@@ -335,7 +333,7 @@ def _prepare(req: SolveRequest) -> _Ctx:
                 id=f"req:{r['date']}:{r['start']}-{r['end']}:{r['role']}:{n + 1}",
                 date=r["date"], start=r["start"], end=r["end"], role=r["role"],
                 skill=r["required_skill"] if n < with_skill else None, strength=r["skill_strength"],
-                pinned=None, fixed=False, priority=r["priority"], status="new", ref=None,
+                pinned=None, fixed=False, priority=r["priority"], ref=None,
             ))
     # Un turno esistente occupa il posto corrispondente (stessa data, orario e
     # ruolo; a parità quello con la stessa competenza): niente doppia copertura.
@@ -346,11 +344,11 @@ def _prepare(req: SolveRequest) -> _Ctx:
         same = [s for s in free if s["skill"] and f.required_skill and _norm(s["skill"]) == _norm(f.required_skill)]
         target = (same or free or [None])[0]
         if target is not None:
-            target.update(pinned=f.employee_id, fixed=True, status=f.status, ref=f.ref)
+            target.update(pinned=f.employee_id, fixed=True, ref=f.ref)
         else:
             raw.append(dict(id=f"fixed:{f.ref or k + 1}", date=f.date, start=f.start, end=f.end, role=f.role,
                             skill=f.required_skill, strength="required", pinned=f.employee_id, fixed=True,
-                            priority=1, status=f.status, ref=f.ref))
+                            priority=1, ref=f.ref))
 
     known = [s["date"] for s in raw] + [w.date for e in req.employees for w in (e.availability or []) + e.unavailable]
     if req.week_start:
@@ -373,7 +371,7 @@ def _prepare(req: SolveRequest) -> _Ctx:
             id=s["id"], date=s["date"], start=a, end=b + DAY if b <= a else b, start_label=s["start"],
             end_label=s["end"], role_label=s["role"], role=_norm(s["role"]), skill_label=s["skill"],
             required_skill=_norm(s["skill"]) if s["skill"] else None, skill_strength=s["strength"],
-            pinned=s["pinned"], fixed=s["fixed"], priority=s["priority"], status=s["status"], ref=s["ref"],
+            pinned=s["pinned"], fixed=s["fixed"], priority=s["priority"], ref=s["ref"],
             category="MORNING" if _hm(s["start"]) < cutoff else "EVENING",
         )
 
@@ -383,7 +381,7 @@ def _prepare(req: SolveRequest) -> _Ctx:
         ctx.history.append(make(dict(
             id=f"hist:{h.ref or k + 1}", date=h.date, start=h.start, end=h.end, role=h.role,
             skill=h.required_skill, strength="required", pinned=h.employee_id, fixed=True, priority=1,
-            status=h.status, ref=h.ref,
+            ref=h.ref,
         )))
 
     for e in req.employees:
@@ -422,7 +420,7 @@ class ShiftView:
     def __init__(self, s: _Shift):
         self.id, self.date, self.start, self.end = s.id, s.date, s.start_label, s.end_label
         self.role, self.skill, self.category, self.minutes = s.role_label, s.skill_label, s.category, s.minutes
-        self.weekday, self.fixed, self.status, self.held_by = s.date.weekday(), s.fixed, s.status, s.pinned
+        self.weekday, self.fixed, self.held_by = s.date.weekday(), s.fixed, s.pinned
 
     def __repr__(self) -> str:
         return f"<turno {self.date} {self.start}-{self.end} {self.role}>"
@@ -462,7 +460,7 @@ class _RuleApi:
     i propri turni; le sue condizioni sono preferenze (peso massimo 50) finché
     il titolare non approva la regola."""
 
-    _FILTERS = ("date", "dates", "days", "start", "end", "within", "role", "skill", "category", "status")
+    _FILTERS = ("date", "dates", "days", "start", "end", "within", "role", "skill", "category")
 
     def __init__(self, ctx: _Ctx, model: cp_model.CpModel, x, by_emp, rule: CodeRule, *, relax_hard: bool,
                  check_mode: bool, conds: list, penalties: list, day_cache: dict):
@@ -535,8 +533,6 @@ class _RuleApi:
         if f.get("skill") is not None and s.required_skill != _norm(f["skill"]):
             return False
         if f.get("category") is not None and s.category != f["category"]:
-            return False
-        if f.get("status") is not None and s.status != f["status"]:
             return False
         if f.get("start") is not None and not _overlaps((s.start, s.end), self.ctx.window(s.date, f["start"], f["end"])):
             return False
@@ -849,9 +845,7 @@ def _build_and_solve(req: SolveRequest, ctx: _Ctx, *, relax_hard: bool, check_mo
         vs = [x[(i, e)] for e in ctx.emp_ids if (i, e) in x]
         if vs:
             model.Add(sum(vs) <= 1)
-            # I posti tenuti da turni congelati/proposti non sono copertura certa.
-            if s.status not in AT_RISK:
-                covered.append((sum(vs), st.coverage_weight * s.priority))
+            covered.append((sum(vs), st.coverage_weight * s.priority))
 
     by_emp: dict[str, list[int]] = defaultdict(list)
     for (i, e) in x:
@@ -1013,12 +1007,10 @@ def solve(req: SolveRequest) -> SolveResponse:
         solve_seconds=elapsed,
         assignments=[
             Assignment(shift_id=s.id, employee_id=owner[i], date=s.date, start=s.start_label, end=s.end_label,
-                       role=s.role_label, required_skill=s.skill_label, fixed=s.fixed,
-                       status=s.status if s.fixed else "new", ref=s.ref)
+                       role=s.role_label, required_skill=s.skill_label, fixed=s.fixed, ref=s.ref)
             for i, s in enumerate(ctx.shifts)
         ],
         unassigned_shift_ids=[ctx.shifts[i].id for i, o in owner.items() if o is None],
-        at_risk_shift_ids=[s.id for s in ctx.shifts if s.status in AT_RISK],
         violations=_violations(solver, conds),
         rule_errors=errors,
         employees=summary,
@@ -1157,12 +1149,11 @@ def gap_candidates(req: GapCandidatesRequest) -> GapCandidatesResponse:
 
     groups: dict[tuple, list[_Shift]] = {}
     for s in ctx.shifts:
-        at_risk = s.status in AT_RISK
-        if s.pinned is not None and not (at_risk and req.include_at_risk):
+        if s.pinned is not None:
             continue
         if not req.include_past and req.today and s.date < req.today:
             continue
-        key = (s.date, s.start_label, s.end_label, s.role_label, s.skill_label, s.id if at_risk else None)
+        key = (s.date, s.start_label, s.end_label, s.role_label, s.skill_label)
         groups.setdefault(key, []).append(s)
 
     pool = list(req.employees)
@@ -1175,13 +1166,12 @@ def gap_candidates(req: GapCandidatesRequest) -> GapCandidatesResponse:
         pool = [e for e in pool if e.auto_assign == flt.auto_assign]
 
     gaps: list[Gap] = []
-    for (d, start, end, role, skill, _risk), slots in groups.items():
+    for (d, start, end, role, skill), slots in groups.items():
         s = slots[0]
         iv = (s.start, s.end)
-        holder = s.pinned if s.status in AT_RISK else None
         cands: list[GapCandidate] = []
         for emp in pool:
-            if emp.id == holder or s.role not in {_norm(r) for r in emp.roles}:
+            if s.role not in {_norm(r) for r in emp.roles}:
                 continue
             if s.required_skill and s.skill_strength == "required" and s.required_skill not in {_norm(k) for k in emp.skills}:
                 continue
@@ -1210,7 +1200,6 @@ def gap_candidates(req: GapCandidatesRequest) -> GapCandidatesResponse:
             ))
         cands.sort(key=lambda c: (not c.already_available, bool(c.would_exceed), c.minutes_this_week, c.same_day_shifts))
         gaps.append(Gap(date=d, start=start, end=end, role=role, required_skill=skill, missing=len(slots),
-                        at_risk=holder is not None, held_by=holder, held_status=s.status if holder else None,
                         candidates=cands[: req.max_candidates]))
     gaps.sort(key=lambda g: (g.date, g.start, g.role))
     return GapCandidatesResponse(gaps=gaps, warnings=list(dict.fromkeys(ctx.warnings)))

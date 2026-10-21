@@ -2,7 +2,7 @@
 
 Il motore è **fisso**: tutto ciò che cambia arriva nella richiesta API.
 Persone e disponibilità, fabbisogno (anche "dal 1° gennaio un cameriere in più"),
-turni esistenti (confermati, congelati, proposti) e **le regole come codice
+turni esistenti e **le regole come codice
 Python** (vibecoding del titolare e, nei loro limiti, dei dipendenti).
 
 Una regola nuova, anche bizzarra, non richiede modifiche al motore: è un pezzo
@@ -29,20 +29,15 @@ messaggio ──► Lovable: parser AI ──► dati strutturati + codice delle
    `POST /availability/check`. Si verificano **solo le regole personali** di quella
    persona ("Marco solo mattine", "Marco 5 turni"), non quelle di coppia o generali
    ("Marco mai con Marta" la risolve il motore in generazione). Con
-   `compatible=false` l'app apre un punto in sospeso al titolare con `conflicts`.
+   `compatible=false` l'app avvisa il titolare con `conflicts`.
    `unmatched_windows` = finestre che non toccano nessuna fascia del fabbisogno, da
    chiarire. Se è il titolare a modificare la disponibilità, l'app avvisa il
    dipendente (dopo la conferma del titolare sul testo).
 4. **Generazione.** `POST /solve` (o `/jobs` in background) con tutto: persone,
-   fabbisogno, turni esistenti, regole. Risposta: assegnazioni (con `fixed`,
-   `status`, `ref`), posti scoperti, posti a rischio (congelati/proposti),
-   violazioni delle regole, regole scartate per errore, riepilogo per persona.
-5. **Dopo la generazione.** Il dipendente non cambia più la disponibilità
-   liberamente: la richiesta diventa un punto in sospeso che il titolare approva.
-   Se approvata, i turni incompatibili diventano `frozen` (posto riservato, non
-   copertura certa) finché il titolare decide. Per sostituirli c'è
-   `POST /gaps/candidates`. Un turno che il titolare vorrebbe dare a qualcuno, in
-   attesa del suo sì, è `proposed`.
+   fabbisogno, turni esistenti, regole. Risposta: assegnazioni (con `fixed` e
+   `ref`), posti scoperti, violazioni delle regole, regole scartate per errore, riepilogo per persona.
+5. **Dopo la generazione.** I cambi li decide il titolare (o un processo con il
+   suo permesso); per trovare chi copre un turno c'è `POST /gaps/candidates`.
 6. **Buchi e disponibilità aggiuntiva.** Fabbisogno aumentato, assenze,
    generazione incompleta: `POST /gaps/candidates` con il calendario attuale come
    `fixed_assignments`. Per ogni buco i candidati sono ordinati: prima chi è già
@@ -60,7 +55,7 @@ messaggio ──► Lovable: parser AI ──► dati strutturati + codice delle
 | POST | `/solve` | genera e risponde a calcolo finito |
 | POST | `/jobs` → GET `/jobs/{id}` | come `/solve`, in background (job tenuti un'ora) |
 | POST | `/availability/check` | disponibilità di una persona contro le sue regole personali |
-| POST | `/gaps/candidates` | buchi e posti a rischio, con chi potrebbe coprirli |
+| POST | `/gaps/candidates` | buchi, con chi potrebbe coprirli |
 | POST | `/requirements/resolve` | fabbisogno effettivo per data |
 | POST | `/rules/validate` | prova le regole (anche di fabbisogno) senza generare |
 | POST | `/requirements/preview` | fabbisogno effettivo con regole di fabbisogno in Python ed eventi, più gli errori |
@@ -86,7 +81,7 @@ Schemi completi e prova interattiva su `/docs`. Se è impostata la variabile
   ],
   "fixed_assignments": [
     {"employee_id": "marta", "date": "2026-12-28", "start": "19:00", "end": "23:00", "role": "Cameriere",
-     "status": "frozen", "ref": "turno-123"}
+     "ref": "turno-123"}
   ],
   "rules": [
     {"id": "m-mattine", "label": "Marco solo mattine", "about": ["marco"],
@@ -118,12 +113,12 @@ provata prima su un modello di prova: se fallisce non tocca il calcolo e finisce
 list set dict tuple int round str bool range date timedelta`.
 
 **Dati:** `shifts` (posti: `id date start end role skill category minutes weekday
-fixed status held_by`), `employees` (`id name roles skills hourly_cost_cents
+fixed held_by`), `employees` (`id name roles skills hourly_cost_cents
 auto_assign`), `dates` (giorni pianificati), `week_start`, `MORNING`, `EVENING`.
 
 **Filtri** (in tutte le funzioni che li accettano): `date`, `dates`, `days`
 (0=lunedì … 6=domenica), `start`/`end` (fascia: conta il turno che la tocca),
-`role`, `skill` (competenza richiesta dal turno), `category`, `status`.
+`role`, `skill` (competenza richiesta dal turno), `category`.
 
 **Persone:** un id, un nome ("Marco"), `emp("Marco")`, una lista, oppure niente = tutti.
 
@@ -265,7 +260,7 @@ soft(works(me, days=[0]) == 0, 30)
 | Limiti mensili | costanti nel codice (già fatto nel mese) |
 | Disponibilità parziale, ferie, malattia | `availability`, `unavailable` |
 | Tappabuchi o personale a chiamata | `auto_assign: false` + `/gaps/candidates` |
-| Turni messi a mano, congelati, proposti | `fixed_assignments.status` |
+| Turni messi a mano | `fixed_assignments` |
 | Rifare solo alcuni giorni | `plan_dates` |
 | Malattia dell'ultimo minuto, buchi | `/gaps/candidates` |
 

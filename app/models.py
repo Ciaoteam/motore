@@ -116,12 +116,6 @@ class FixedAssignment(BaseModel):
     end: HHMM
     role: str
     required_skill: Optional[str] = None
-    status: Literal["confirmed", "frozen", "proposed"] = Field(
-        default="confirmed",
-        description="confirmed = turno certo; frozen = congelato in attesa della decisione del titolare; "
-        "proposed = proposto al dipendente, si aspetta la sua risposta. frozen e proposed tengono il posto "
-        "riservato ma non contano come copertura certa (finiscono in at_risk).",
-    )
     ref: Optional[str] = Field(default=None, description="Id del turno nell'app, restituito tale e quale.")
 
 
@@ -272,9 +266,6 @@ class Assignment(BaseModel):
     role: str
     required_skill: Optional[str] = None
     fixed: bool = Field(default=False, description="true = turno già esistente, da non riscrivere.")
-    status: Literal["new", "confirmed", "frozen", "proposed"] = Field(
-        default="new", description="new = assegnazione calcolata ora dal motore."
-    )
     ref: Optional[str] = None
 
 
@@ -310,9 +301,6 @@ class SolveResponse(BaseModel):
     solve_seconds: float
     assignments: list[Assignment]
     unassigned_shift_ids: list[str]
-    at_risk_shift_ids: list[str] = Field(
-        default_factory=list, description="Posti tenuti da turni congelati o proposti: copertura non certa."
-    )
     violations: list[Violation]
     rule_errors: list[RuleError] = Field(
         default_factory=list, description="Regole scartate perché il codice non è valido: vanno corrette."
@@ -424,9 +412,6 @@ class GapCandidatesRequest(BaseModel):
     candidate_filter: CandidateFilter = Field(default_factory=CandidateFilter)
     max_candidates: int = Field(default=5, ge=1, le=50)
     include_past: bool = Field(default=False, description="false = ignora i buchi prima di `today`.")
-    include_at_risk: bool = Field(
-        default=True, description="true = anche i posti tenuti da turni congelati o proposti, con i possibili sostituti."
-    )
     today: Optional[date] = None
 
 
@@ -447,9 +432,6 @@ class Gap(BaseModel):
     role: str
     required_skill: Optional[str] = None
     missing: int
-    at_risk: bool = Field(default=False, description="true = posto tenuto da un turno congelato o proposto.")
-    held_by: Optional[str] = Field(default=None, description="Chi tiene il posto a rischio.")
-    held_status: Optional[str] = None
     candidates: list[GapCandidate]
 
 

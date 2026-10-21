@@ -108,33 +108,21 @@ def test_solo_alcune_date_gli_altri_giorni_restano_contesto():
     }  # equilibrio: Bea prende martedì perché Anna lavora già lunedì
 
 
-# ── turni esistenti: confermati, congelati, proposti ────────────────────────
+# ── turni esistenti ─────────────────────────────────────────────────────────
 
 
-def test_turno_esistente_occupa_il_posto_e_congelato_e_a_rischio():
+def test_turno_esistente_occupa_il_posto():
     r = solve(req(
         employees=[emp("anna"), emp("bea")],
         requirements=[need(MON, n=2)],
         fixed_assignments=[
             {"employee_id": "anna", "date": MON, "start": "18:00", "end": "23:00", "role": "Cameriere", "ref": "s1"},
-            {"employee_id": "bea", "date": MON, "start": "18:00", "end": "23:00", "role": "Cameriere",
-             "status": "frozen", "ref": "s2"},
         ],
     ))
     assert len(r.assignments) == 2
-    assert {a.ref: a.status for a in r.assignments} == {"s1": "confirmed", "s2": "frozen"}
-    assert len(r.at_risk_shift_ids) == 1
-
-
-def test_sostituti_per_un_turno_congelato():
-    g = gap_candidates(GapCandidatesRequest.model_validate({
-        "week_start": MON, "employees": [emp("anna"), emp("bea"), emp("cuoco", roles=["Cuoco"])],
-        "requirements": [need(MON)],
-        "fixed_assignments": [{"employee_id": "anna", "date": MON, "start": "18:00", "end": "23:00",
-                               "role": "Cameriere", "status": "frozen"}],
-    }))
-    assert len(g.gaps) == 1 and g.gaps[0].at_risk and g.gaps[0].held_by == "anna"
-    assert [c.employee_id for c in g.gaps[0].candidates] == ["bea"]
+    fixed = [a for a in r.assignments if a.fixed]
+    assert [(a.ref, a.employee_id) for a in fixed] == [("s1", "anna")]
+    assert {a.employee_id for a in r.assignments} == {"anna", "bea"}
 
 
 # ── regole Python (vibecoding) ──────────────────────────────────────────────
