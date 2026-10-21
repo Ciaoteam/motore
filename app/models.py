@@ -477,6 +477,11 @@ class RulesValidateResponse(BaseModel):
     ok: bool
     rule_errors: list[RuleError]
     conditions: dict[str, int] = Field(description="Quante condizioni ha generato ogni regola valida.")
+    conflicts: list[Violation] = Field(
+        default_factory=list,
+        description="Se le regole obbligatorie insieme non si possono rispettare nella settimana: le condizioni da "
+        "rompere per uscirne (vuoto se si può, o se il motore non è arrivato a dirlo in tempo).",
+    )
 
 
 # ── Controllo del calendario attuale ────────────────────────────────────────

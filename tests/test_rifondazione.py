@@ -172,6 +172,16 @@ def test_validate_controlla_anche_il_fabbisogno():
     assert not res.ok and res.rule_errors[0].rule_id == "rotta"
 
 
+def test_validate_segnala_regole_obbligatorie_in_contrasto():
+    base = {"week_start": MON, "employees": [emp("anna"), emp("bea")], "requirement_rules": GRID}
+    almeno = {"id": "almeno", "label": "Anna almeno 3 turni", "code": 'hard(works("anna") >= 3)', "about": ["anna"]}
+    massimo = {"id": "massimo", "label": "Anna al massimo 2 turni", "code": 'hard(works("anna") <= 2)', "about": ["anna"]}
+    res = validate_rules(RulesValidateRequest.model_validate({**base, "rules": [almeno, massimo]}))
+    assert res.ok and {c.rule_id for c in res.conflicts} & {"almeno", "massimo"}
+    res = validate_rules(RulesValidateRequest.model_validate({**base, "rules": [almeno]}))
+    assert res.ok and res.conflicts == []
+
+
 # ── controllo del calendario attuale ────────────────────────────────────────
 
 

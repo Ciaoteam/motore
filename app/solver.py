@@ -1075,7 +1075,16 @@ def validate_rules(req: RulesValidateRequest) -> RulesValidateResponse:
     ctx = _prepare(sreq)
     _ok, errors, counts = _probe_rules(sreq, ctx)
     errors = list(ctx.need_errors) + errors
-    return RulesValidateResponse(ok=not errors, rule_errors=errors, conditions=counts)
+    conflicts: list[Violation] = []
+    # Le obbligatorie insieme si possono rispettare? Se no, quali rompere
+    # (le regole con errori restano fuori, come in generazione).
+    limit = float(os.environ.get("RULES_FEASIBILITY_SECONDS", "5"))
+    _s, status, _x, _c, _e = _build_and_solve(sreq, ctx, relax_hard=False, time_limit=limit)
+    if status == cp_model.INFEASIBLE:
+        solver, status, _x, conds, _e = _build_and_solve(sreq, ctx, relax_hard=True, time_limit=limit)
+        if status in (cp_model.OPTIMAL, cp_model.FEASIBLE):
+            conflicts = [v for v in _violations(solver, conds) if v.severity == "hard"]
+    return RulesValidateResponse(ok=not errors, rule_errors=errors, conditions=counts, conflicts=conflicts)
 
 
 # ── Controllo immediato della disponibilità di una persona ──────────────────
