@@ -926,15 +926,32 @@ def _build_and_solve(req: SolveRequest, ctx: _Ctx, *, relax_hard: bool, check_mo
     for p in ctx.asked:
         if p in x and st.ask_weight:
             penalties.append((x[p], st.ask_weight))
-    # Meno cambi possibili: ogni posto che non resta a chi lo ha ora costa move_cost.
-    for i, s in enumerate(ctx.shifts):
-        if s.current and s.move_cost and (i, s.current) in x:
-            penalties.append((1 - x[(i, s.current)], s.move_cost))
-    # Scenari: ognuno rinuncia ad almeno uno dei cambi delle soluzioni precedenti.
+    # Meno cambi possibili, per gruppi di posti uguali (stessa data, orario, ruolo,
+    # competenza): chi ha ora uno di quei posti e ne tiene uno non ha cambiato,
+    # in qualunque dei posti uguali lo metta il motore. Ogni turno perso costa move_cost.
+    cnt = _group_counts(ctx, model, x)
+    for g, holders in _current_by_group(ctx).items():
+        for e, costs in holders.items():
+            if (g, e) not in cnt:
+                continue  # non può più averlo (indisponibile, ruolo): il cambio è comunque contato
+            kept = [model.NewBoolVar("") for _ in costs]
+            model.Add(sum(kept) <= cnt[(g, e)])
+            for k, c in zip(kept, costs):
+                if c:
+                    penalties.append((1 - k, c))
+    # Scenari: ognuno rinuncia ad almeno uno dei cambi delle soluzioni precedenti
+    # (contati per gruppo: due persone scambiate fra posti uguali non sono uno scenario nuovo).
     for prev in exclude or []:
-        lits = [x[p] if v else x[p].Not() for p, v in prev.items() if p in x]
-        if lits:
-            model.AddBoolOr([lit.Not() for lit in lits])
+        diffs = []
+        for key, v in prev.items():
+            if key not in cnt:
+                continue
+            d = model.NewBoolVar("")
+            model.Add(cnt[key] == v).OnlyEnforceIf(d.Not())
+            model.Add(cnt[key] != v).OnlyEnforceIf(d)
+            diffs.append(d)
+        if diffs:
+            model.AddBoolOr(diffs)
 
     conds: list[_Cond] = []
     day_cache: dict = {}
@@ -1014,29 +1031,84 @@ def _violations(solver, conds: list[_Cond]) -> list[Violation]:
             for c in conds if c.broken(solver)]
 
 
-def _changed(ctx: _Ctx, solver, x) -> dict:
-    """I cambi della soluzione rispetto alla settimana attuale (o, senza settimana attuale, le assegnazioni):
-    le scelte che uno scenario successivo non può ripetere tutte."""
-    has_current = any(s.current for s in ctx.shifts)
-    out: dict = {}
-    for (i, e), v in x.items():
-        s = ctx.shifts[i]
-        if s.pinned:
-            continue
-        val = bool(solver.Value(v))
-        if has_current:
-            if val != (s.current == e):
-                out[(i, e)] = val
-        elif val:
-            out[(i, e)] = True
+def _group_key(s: _Shift) -> tuple:
+    return (s.date, s.start_label, s.end_label, s.role, s.required_skill)
+
+
+def _groups(ctx: _Ctx) -> dict[tuple, list[int]]:
+    """Posti uguali e non fissi: per il motore sono intercambiabili."""
+    out: dict[tuple, list[int]] = defaultdict(list)
+    for i, s in enumerate(ctx.shifts):
+        if not s.pinned:
+            out[_group_key(s)].append(i)
     return out
 
 
-def _result(ctx: _Ctx, solver, x, conds) -> dict:
+def _group_counts(ctx: _Ctx, model, x) -> dict:
+    cnt = {}
+    for g, idxs in _groups(ctx).items():
+        for e in ctx.emp_ids:
+            vs = [x[(i, e)] for i in idxs if (i, e) in x]
+            if vs:
+                v = model.NewIntVar(0, len(vs), "")
+                model.Add(v == sum(vs))
+                cnt[(g, e)] = v
+    return cnt
+
+
+def _current_by_group(ctx: _Ctx) -> dict[tuple, dict[str, list[int]]]:
+    out: dict[tuple, dict[str, list[int]]] = defaultdict(lambda: defaultdict(list))
+    for g, idxs in _groups(ctx).items():
+        for i in idxs:
+            s = ctx.shifts[i]
+            if s.current:
+                out[g][s.current].append(s.move_cost)
+    return out
+
+
+def _owners(ctx: _Ctx, solver, x) -> dict[int, Optional[str]]:
+    """Chi ha ogni posto. Fra posti uguali chi aveva già il posto lo tiene, nello stesso turno dell'app."""
     owner: dict[int, Optional[str]] = {i: None for i in range(len(ctx.shifts))}
     for (i, e), v in x.items():
         if solver.Value(v):
             owner[i] = e
+    for idxs in _groups(ctx).values():
+        if len(idxs) < 2:
+            continue
+        new = [owner[i] for i in idxs if owner[i]]
+        keep: dict[int, str] = {}
+        for i in idxs:
+            c = ctx.shifts[i].current
+            if c and c in new:
+                new.remove(c)
+                keep[i] = c
+        for i in idxs:
+            owner[i] = keep.get(i) or (new.pop(0) if new else None)
+    return owner
+
+
+def _changed(ctx: _Ctx, solver, x) -> dict:
+    """I cambi della soluzione rispetto alla settimana attuale (o, senza settimana attuale, le assegnazioni),
+    per gruppo di posti uguali: le scelte che uno scenario successivo non può ripetere tutte."""
+    has_current = any(s.current for s in ctx.shifts)
+    out: dict = {}
+    for g, idxs in _groups(ctx).items():
+        now: dict[str, int] = defaultdict(int)
+        was: dict[str, int] = defaultdict(int)
+        for i in idxs:
+            if ctx.shifts[i].current:
+                was[ctx.shifts[i].current] += 1
+            for e in ctx.emp_ids:
+                if (i, e) in x and solver.Value(x[(i, e)]):
+                    now[e] += 1
+        for e in set(now) | set(was):
+            if (has_current and now[e] != was[e]) or (not has_current and now[e]):
+                out[(g, e)] = now[e]
+    return out
+
+
+def _result(ctx: _Ctx, solver, x, conds) -> dict:
+    owner = _owners(ctx, solver, x)
     summary = []
     for e in ctx.emp_ids:
         mine = [ctx.shifts[i] for i, o in owner.items() if o == e]

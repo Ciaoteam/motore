@@ -324,3 +324,17 @@ def test_persona_da_chiedere_solo_se_serve():
                               emp("bea", availability=[])],
                    requirements=[need(MON), need(TUE)]))
     assert len(r2.unassigned_shift_ids) == 1
+
+
+def test_posti_uguali_non_contano_come_cambi():
+    # Due posti uguali giovedì (Anna e Bea); Anna va via: entra Carla, Bea resta nel suo turno.
+    THU = "2026-12-31"
+    week = [cur("anna", THU, ref="a"), cur("bea", THU, ref="b")]
+    r = solve(req(employees=[emp("anna", unavailable=[{"date": THU}]), emp("bea"), emp("carla")],
+                  requirements=[need(THU, n=2)], current_assignments=week, alternatives=1))
+    assert r.changes == 1
+    got = {a.ref: a.employee_id for a in r.assignments}
+    assert got == {"a": "carla", "b": "bea"}
+    # Nessun altro modo con un solo cambio: l'alternativa, se c'è, non è la stessa permutata.
+    for alt in r.alternatives:
+        assert {a.ref: a.employee_id for a in alt.assignments} != got
