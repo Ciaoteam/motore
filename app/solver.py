@@ -133,7 +133,6 @@ class _Ctx:
     emp_by_id: dict[str, Employee]
     eligible: dict[tuple[int, str], bool] = field(default_factory=dict)
     asked: set[tuple[int, str]] = field(default_factory=set)  # ammissibile solo in una ask_window
-    dropped: list[str] = field(default_factory=list)  # turni attuali senza più un posto
     warnings: list[str] = field(default_factory=list)
     history: list["_Shift"] = field(default_factory=list)
     need_errors: list = field(default_factory=list)
@@ -327,7 +326,6 @@ class _NeedApi:
 def _prepare(req: SolveRequest) -> _Ctx:
     plan = set(req.plan_dates) if req.plan_dates else None
     raw: list[dict] = []
-    raw_dropped: list[str] = []
     resolved, need_errors = resolve_with_code(req.week_start, req.horizon_days, req.requirement_rules,
                                               req.requirements, req.need_rules, req.events)
     for r in resolved:
@@ -356,24 +354,21 @@ def _prepare(req: SolveRequest) -> _Ctx:
                             skill=f.required_skill, strength="required", pinned=f.employee_id, fixed=True,
                             priority=1, ref=f.ref))
     # La settimana com'è ora: ogni turno prende il suo posto come «attuale», il
-    # motore può cambiarlo pagando move_cost. Fuori dalle date pianificate è
-    # solo contesto (come un turno fisso).
+    # motore può cambiarlo pagando move_cost. Fuori dalle date pianificate, o
+    # senza un posto del fabbisogno che gli corrisponda, resta com'è (come un
+    # turno fisso: conta per ore, riposi e regole).
     for k, c in enumerate(req.current_assignments):
-        if plan is not None and c.date not in plan:
-            raw.append(dict(id=f"fixed:{c.ref or 'cur' + str(k + 1)}", date=c.date, start=c.start, end=c.end,
-                            role=c.role, skill=c.required_skill, strength="required", pinned=c.employee_id,
-                            fixed=True, priority=1, ref=c.ref))
-            continue
         key = _slot_key(c.date, c.start, c.end, c.role)
         free = [s for s in raw if s["pinned"] is None and s.get("current") is None
                 and _slot_key(s["date"], s["start"], s["end"], s["role"]) == key]
         same = [s for s in free if s["skill"] and c.required_skill and _norm(s["skill"]) == _norm(c.required_skill)]
-        target = (same or free or [None])[0]
+        target = (same or free or [None])[0] if plan is None or c.date in plan else None
         if target is not None:
             target.update(current=c.employee_id, move_cost=c.move_cost, ref=c.ref)
         else:
-            dropped_ref = c.ref or f"{c.employee_id}:{c.date}:{c.start}-{c.end}"
-            raw_dropped.append(dropped_ref)
+            raw.append(dict(id=f"fixed:{c.ref or 'cur' + str(k + 1)}", date=c.date, start=c.start, end=c.end,
+                            role=c.role, skill=c.required_skill, strength="required", pinned=c.employee_id,
+                            fixed=True, priority=1, ref=c.ref))
 
     known = [s["date"] for s in raw] + [w.date for e in req.employees for w in (e.availability or []) + e.unavailable]
     if req.week_start:
@@ -387,7 +382,7 @@ def _prepare(req: SolveRequest) -> _Ctx:
         plan_dates = sorted({s["date"] for s in raw})
     cutoff = _hm(req.settings.category_cutoff)
     ctx = _Ctx(base=base, plan_dates=plan_dates, shifts=[], employees=list(req.employees),
-               emp_by_id={e.id: e for e in req.employees}, need_errors=need_errors, dropped=raw_dropped)
+               emp_by_id={e.id: e for e in req.employees}, need_errors=need_errors)
 
     def make(s: dict) -> _Shift:
         a = (s["date"] - base).days * DAY + _hm(s["start"])
@@ -1062,8 +1057,7 @@ def _result(ctx: _Ctx, solver, x, conds) -> dict:
         unassigned_shift_ids=[ctx.shifts[i].id for i, o in owner.items() if o is None],
         violations=_violations(solver, conds),
         employees=summary,
-        changes=moved + len(ctx.dropped),
-        dropped_refs=list(ctx.dropped),
+        changes=moved,
     )
 
 

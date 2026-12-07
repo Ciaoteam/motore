@@ -331,7 +331,6 @@ class SolveAlternative(BaseModel):
     violations: list[Violation]
     employees: list[EmployeeSummary]
     changes: int
-    dropped_refs: list[str]
 
 
 class SolveResponse(BaseModel):
@@ -353,10 +352,7 @@ class SolveResponse(BaseModel):
     warnings: list[str]
     changes: int = Field(
         default=0, description="Posti della settimana attuale (current_assignments) che cambiano persona o restano "
-        "scoperti, più quelli in dropped_refs.",
-    )
-    dropped_refs: list[str] = Field(
-        default_factory=list, description="Turni attuali che non corrispondono più a nessun posto del fabbisogno."
+        "scoperti. Un turno attuale senza un posto del fabbisogno resta com'è (fixed).",
     )
     alternatives: list[SolveAlternative] = Field(default_factory=list)
 

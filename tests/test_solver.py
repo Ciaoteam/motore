@@ -304,10 +304,11 @@ def test_un_giorno_libero_sposta_solo_quel_turno():
     assert alt_tue.employee_id not in (tue.employee_id, "bea")
 
 
-def test_turno_attuale_senza_posto_torna_in_dropped():
+def test_turno_attuale_senza_posto_resta_fisso():
     r = solve(req(employees=[emp("anna")], requirements=[need(MON)],
                   current_assignments=[cur("anna", MON, ref="s1"), cur("anna", TUE, ref="s2")]))
-    assert r.dropped_refs == ["s2"] and r.changes == 1
+    extra = next(a for a in r.assignments if a.ref == "s2")
+    assert extra.fixed and extra.employee_id == "anna" and r.changes == 0
 
 
 def test_persona_da_chiedere_solo_se_serve():
