@@ -68,6 +68,12 @@ class Employee(BaseModel):
         default=True,
         description="false = tappabuchi/extra: mai assegnato dal motore, conta solo nei turni fissi.",
     )
+    ask_windows: list[TimeWindow] = Field(
+        default_factory=list,
+        description="Finestre fuori dalla sua disponibilità in cui gli si può CHIEDERE di lavorare: usabili solo "
+        "se le manda l'app (il titolare ha deciso di chiedere), ogni turno lì costa settings.ask_weight e torna "
+        "con asked=true.",
+    )
 
 
 class _Need(BaseModel):
@@ -119,6 +125,14 @@ class FixedAssignment(BaseModel):
     ref: Optional[str] = Field(default=None, description="Id del turno nell'app, restituito tale e quale.")
 
 
+class CurrentAssignment(FixedAssignment):
+    """Turno della settimana com'è ora, che il motore può spostare: ogni turno che cambia persona (o resta
+    scoperto) costa `move_cost`. L'app lo pesa: poco in bozza, molto se la settimana è già stata mandata,
+    moltissimo se è domani."""
+
+    move_cost: int = Field(default=50, ge=0, le=100000)
+
+
 class Settings(BaseModel):
     min_rest_minutes: int = Field(
         default=480, ge=0, le=24 * 60,
@@ -139,6 +153,11 @@ class Settings(BaseModel):
     category_cutoff: HHMM = Field(default="14:00", description="Mattina se il turno inizia prima di quest'ora.")
     fairness_weight: int = Field(default=2, ge=0, le=1000, description="Quanto bilanciare i turni fra le persone.")
     coverage_weight: int = Field(default=1000, ge=1, description="Valore di ogni turno coperto.")
+    ask_weight: int = Field(
+        default=300, ge=0, le=100000,
+        description="Costo di ogni turno messo in una ask_window (persona da chiedere): sotto coverage_weight, "
+        "così si chiede solo per coprire un posto che altrimenti resta scoperto.",
+    )
 
 
 
@@ -232,6 +251,15 @@ class SolveRequest(BaseModel):
     fixed_assignments: list[FixedAssignment] = Field(
         default_factory=list, description="Turni esistenti da tenere: occupano il posto del fabbisogno."
     )
+    current_assignments: list[CurrentAssignment] = Field(
+        default_factory=list,
+        description="La settimana com'è ora (turni che si possono spostare): il motore cambia il meno possibile.",
+    )
+    alternatives: int = Field(
+        default=0, ge=0, le=3,
+        description="Quante soluzioni diverse oltre alla migliore: ognuna rinuncia ad almeno uno dei cambi "
+        "delle precedenti (scenari da confrontare).",
+    )
     rules: list[CodeRule] = Field(default_factory=list, description="Vincoli come codice Python.")
     need_rules: list[NeedRule] = Field(default_factory=list, description="Fabbisogno calcolato da codice Python.")
     events: list[Event] = Field(default_factory=list, description="Eventi e chiusure (dati per need_rules).")
@@ -266,7 +294,11 @@ class Assignment(BaseModel):
     role: str
     required_skill: Optional[str] = None
     fixed: bool = Field(default=False, description="true = turno già esistente, da non riscrivere.")
-    ref: Optional[str] = None
+    ref: Optional[str] = Field(default=None, description="Id del turno nell'app (fisso o attuale), tale e quale.")
+    current_employee_id: Optional[str] = Field(
+        default=None, description="Chi ha questo posto ora (current_assignments): diverso da employee_id = cambio."
+    )
+    asked: bool = Field(default=False, description="true = messo in una ask_window: serve il suo sì.")
 
 
 class Violation(BaseModel):
@@ -290,6 +322,18 @@ class EmployeeSummary(BaseModel):
     evening: int
 
 
+class SolveAlternative(BaseModel):
+    """Un'altra soluzione: stessi campi della principale."""
+
+    objective: Optional[float] = None
+    assignments: list[Assignment]
+    unassigned_shift_ids: list[str]
+    violations: list[Violation]
+    employees: list[EmployeeSummary]
+    changes: int
+    dropped_refs: list[str]
+
+
 class SolveResponse(BaseModel):
     status: Literal["OPTIMAL", "FEASIBLE", "INFEASIBLE", "NO_SOLUTION"]
     relaxed_hard: bool = Field(
@@ -307,6 +351,14 @@ class SolveResponse(BaseModel):
     )
     employees: list[EmployeeSummary]
     warnings: list[str]
+    changes: int = Field(
+        default=0, description="Posti della settimana attuale (current_assignments) che cambiano persona o restano "
+        "scoperti, più quelli in dropped_refs.",
+    )
+    dropped_refs: list[str] = Field(
+        default_factory=list, description="Turni attuali che non corrispondono più a nessun posto del fabbisogno."
+    )
+    alternatives: list[SolveAlternative] = Field(default_factory=list)
 
 
 # ── Controllo disponibilità e fabbisogno ────────────────────────────────────

@@ -262,6 +262,10 @@ soft(works(me, days=[0]) == 0, 30)
 | Tappabuchi o personale a chiamata | `auto_assign: false` + `/gaps/candidates` |
 | Turni messi a mano | `fixed_assignments` |
 | Rifare solo alcuni giorni | `plan_dates` |
+| Cambiare una settimana già fatta, col minor numero di cambi | `current_assignments` (con `move_cost`) → `changes`, `current_employee_id`, `dropped_refs` |
+| Scenari da confrontare | `alternatives: 1-3` → ognuno rinuncia ad almeno un cambio dei precedenti |
+| Chiedere a chi non ha dato disponibilità (solo se deciso) | `ask_windows` + `settings.ask_weight` → `asked: true` |
+| Nessuna soluzione rispetta tutto | `relaxed_hard: true`, le regole da allentare in `violations` |
 | Malattia dell'ultimo minuto, buchi | `/gaps/candidates` |
 
 **Non ancora supportato:** turni a orario flessibile, dove il motore sceglie anche

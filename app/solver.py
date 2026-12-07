@@ -59,6 +59,7 @@ from .models import (
     RulesValidateRequest,
     RulesValidateResponse,
     SlotRef,
+    SolveAlternative,
     SolveRequest,
     SolveResponse,
     TimeWindow,
@@ -115,6 +116,8 @@ class _Shift:
     priority: int
     ref: Optional[str]
     category: str
+    current: Optional[str] = None  # chi ha il posto ora (current_assignments)
+    move_cost: int = 0
 
     @property
     def minutes(self) -> int:
@@ -129,6 +132,8 @@ class _Ctx:
     employees: list[Employee]
     emp_by_id: dict[str, Employee]
     eligible: dict[tuple[int, str], bool] = field(default_factory=dict)
+    asked: set[tuple[int, str]] = field(default_factory=set)  # ammissibile solo in una ask_window
+    dropped: list[str] = field(default_factory=list)  # turni attuali senza più un posto
     warnings: list[str] = field(default_factory=list)
     history: list["_Shift"] = field(default_factory=list)
     need_errors: list = field(default_factory=list)
@@ -322,6 +327,7 @@ class _NeedApi:
 def _prepare(req: SolveRequest) -> _Ctx:
     plan = set(req.plan_dates) if req.plan_dates else None
     raw: list[dict] = []
+    raw_dropped: list[str] = []
     resolved, need_errors = resolve_with_code(req.week_start, req.horizon_days, req.requirement_rules,
                                               req.requirements, req.need_rules, req.events)
     for r in resolved:
@@ -349,6 +355,25 @@ def _prepare(req: SolveRequest) -> _Ctx:
             raw.append(dict(id=f"fixed:{f.ref or k + 1}", date=f.date, start=f.start, end=f.end, role=f.role,
                             skill=f.required_skill, strength="required", pinned=f.employee_id, fixed=True,
                             priority=1, ref=f.ref))
+    # La settimana com'è ora: ogni turno prende il suo posto come «attuale», il
+    # motore può cambiarlo pagando move_cost. Fuori dalle date pianificate è
+    # solo contesto (come un turno fisso).
+    for k, c in enumerate(req.current_assignments):
+        if plan is not None and c.date not in plan:
+            raw.append(dict(id=f"fixed:{c.ref or 'cur' + str(k + 1)}", date=c.date, start=c.start, end=c.end,
+                            role=c.role, skill=c.required_skill, strength="required", pinned=c.employee_id,
+                            fixed=True, priority=1, ref=c.ref))
+            continue
+        key = _slot_key(c.date, c.start, c.end, c.role)
+        free = [s for s in raw if s["pinned"] is None and s.get("current") is None
+                and _slot_key(s["date"], s["start"], s["end"], s["role"]) == key]
+        same = [s for s in free if s["skill"] and c.required_skill and _norm(s["skill"]) == _norm(c.required_skill)]
+        target = (same or free or [None])[0]
+        if target is not None:
+            target.update(current=c.employee_id, move_cost=c.move_cost, ref=c.ref)
+        else:
+            dropped_ref = c.ref or f"{c.employee_id}:{c.date}:{c.start}-{c.end}"
+            raw_dropped.append(dropped_ref)
 
     known = [s["date"] for s in raw] + [w.date for e in req.employees for w in (e.availability or []) + e.unavailable]
     if req.week_start:
@@ -362,7 +387,7 @@ def _prepare(req: SolveRequest) -> _Ctx:
         plan_dates = sorted({s["date"] for s in raw})
     cutoff = _hm(req.settings.category_cutoff)
     ctx = _Ctx(base=base, plan_dates=plan_dates, shifts=[], employees=list(req.employees),
-               emp_by_id={e.id: e for e in req.employees}, need_errors=need_errors)
+               emp_by_id={e.id: e for e in req.employees}, need_errors=need_errors, dropped=raw_dropped)
 
     def make(s: dict) -> _Shift:
         a = (s["date"] - base).days * DAY + _hm(s["start"])
@@ -373,6 +398,7 @@ def _prepare(req: SolveRequest) -> _Ctx:
             required_skill=_norm(s["skill"]) if s["skill"] else None, skill_strength=s["strength"],
             pinned=s["pinned"], fixed=s["fixed"], priority=s["priority"], ref=s["ref"],
             category="MORNING" if _hm(s["start"]) < cutoff else "EVENING",
+            current=s.get("current"), move_cost=s.get("move_cost", 0),
         )
 
     for s in raw:
@@ -388,16 +414,22 @@ def _prepare(req: SolveRequest) -> _Ctx:
         roles = {_norm(r) for r in e.roles}
         skills = {_norm(k) for k in e.skills}
         avail = None if e.availability is None else _merge([ctx.tw(w) for w in e.availability])
+        ask = _merge([ctx.tw(w) for w in e.ask_windows])
         unavail = [ctx.tw(w) for w in e.unavailable]
         for i, s in enumerate(ctx.shifts):
             ok = e.auto_assign and s.role in roles
             if ok and s.required_skill and s.skill_strength == "required":
                 ok = s.required_skill in skills
-            if ok and avail is not None:
-                ok = any(a <= s.start and s.end <= b for a, b in avail)
+            asked = False
+            if ok and avail is not None and not any(a <= s.start and s.end <= b for a, b in avail):
+                # Fuori dalla sua disponibilità: solo dove l'app ha detto che gli si può chiedere.
+                asked = any(a <= s.start and s.end <= b for a, b in ask)
+                ok = asked
             if ok and any(_overlaps((s.start, s.end), u) for u in unavail):
                 ok = False
             ctx.eligible[(i, e.id)] = ok
+            if ok and asked:
+                ctx.asked.add((i, e.id))
 
     for s in ctx.shifts:
         if s.pinned and s.pinned not in ctx.emp_by_id:
@@ -825,7 +857,7 @@ class _RuleApi:
 
 
 def _build_and_solve(req: SolveRequest, ctx: _Ctx, *, relax_hard: bool, check_mode: bool = False,
-                     time_limit: Optional[float] = None):
+                     time_limit: Optional[float] = None, exclude: Optional[list[dict]] = None):
     model = cp_model.CpModel()
     st = req.settings
     x: dict[tuple[int, str], cp_model.IntVar] = {}
@@ -894,6 +926,20 @@ def _build_and_solve(req: SolveRequest, ctx: _Ctx, *, relax_hard: bool, check_mo
         if sh.required_skill and sh.skill_strength == "preferred" and not sh.pinned:
             if sh.required_skill not in {_norm(k) for k in ctx.emp_by_id[e].skills}:
                 penalties.append((v, st.preferred_skill_weight))
+
+    # Persone da chiedere: ogni turno in una ask_window costa (si chiede solo se serve).
+    for p in ctx.asked:
+        if p in x and st.ask_weight:
+            penalties.append((x[p], st.ask_weight))
+    # Meno cambi possibili: ogni posto che non resta a chi lo ha ora costa move_cost.
+    for i, s in enumerate(ctx.shifts):
+        if s.current and s.move_cost and (i, s.current) in x:
+            penalties.append((1 - x[(i, s.current)], s.move_cost))
+    # Scenari: ognuno rinuncia ad almeno uno dei cambi delle soluzioni precedenti.
+    for prev in exclude or []:
+        lits = [x[p] if v else x[p].Not() for p, v in prev.items() if p in x]
+        if lits:
+            model.AddBoolOr([lit.Not() for lit in lits])
 
     conds: list[_Cond] = []
     day_cache: dict = {}
@@ -973,21 +1019,25 @@ def _violations(solver, conds: list[_Cond]) -> list[Violation]:
             for c in conds if c.broken(solver)]
 
 
-def solve(req: SolveRequest) -> SolveResponse:
-    t0 = time.monotonic()
-    ctx = _prepare(req)
-    solver, status, x, conds, errors = _build_and_solve(req, ctx, relax_hard=False)
-    relaxed = False
-    if status == cp_model.INFEASIBLE:
-        relaxed = True
-        solver, status, x, conds, errors = _build_and_solve(req, ctx, relax_hard=True)
-    elapsed = round(time.monotonic() - t0, 3)
-    if status not in (cp_model.OPTIMAL, cp_model.FEASIBLE):
-        return SolveResponse(
-            status="INFEASIBLE" if status == cp_model.INFEASIBLE else "NO_SOLUTION", relaxed_hard=relaxed,
-            solve_seconds=elapsed, assignments=[], unassigned_shift_ids=[s.id for s in ctx.shifts], violations=[],
-            rule_errors=errors, employees=[], warnings=ctx.warnings,
-        )
+def _changed(ctx: _Ctx, solver, x) -> dict:
+    """I cambi della soluzione rispetto alla settimana attuale (o, senza settimana attuale, le assegnazioni):
+    le scelte che uno scenario successivo non può ripetere tutte."""
+    has_current = any(s.current for s in ctx.shifts)
+    out: dict = {}
+    for (i, e), v in x.items():
+        s = ctx.shifts[i]
+        if s.pinned:
+            continue
+        val = bool(solver.Value(v))
+        if has_current:
+            if val != (s.current == e):
+                out[(i, e)] = val
+        elif val:
+            out[(i, e)] = True
+    return out
+
+
+def _result(ctx: _Ctx, solver, x, conds) -> dict:
     owner: dict[int, Optional[str]] = {i: None for i in range(len(ctx.shifts))}
     for (i, e), v in x.items():
         if solver.Value(v):
@@ -1000,21 +1050,58 @@ def solve(req: SolveRequest) -> SolveResponse:
             morning=sum(1 for s in mine if s.category == "MORNING"),
             evening=sum(1 for s in mine if s.category == "EVENING"),
         ))
-    return SolveResponse(
-        status="OPTIMAL" if status == cp_model.OPTIMAL else "FEASIBLE",
-        relaxed_hard=relaxed,
+    moved = sum(1 for i, s in enumerate(ctx.shifts) if s.current and owner[i] != s.current)
+    return dict(
         objective=solver.ObjectiveValue(),
-        solve_seconds=elapsed,
         assignments=[
             Assignment(shift_id=s.id, employee_id=owner[i], date=s.date, start=s.start_label, end=s.end_label,
-                       role=s.role_label, required_skill=s.skill_label, fixed=s.fixed, ref=s.ref)
+                       role=s.role_label, required_skill=s.skill_label, fixed=s.fixed, ref=s.ref,
+                       current_employee_id=s.current, asked=(i, owner[i]) in ctx.asked)
             for i, s in enumerate(ctx.shifts)
         ],
         unassigned_shift_ids=[ctx.shifts[i].id for i, o in owner.items() if o is None],
         violations=_violations(solver, conds),
-        rule_errors=errors,
         employees=summary,
+        changes=moved + len(ctx.dropped),
+        dropped_refs=list(ctx.dropped),
+    )
+
+
+def solve(req: SolveRequest) -> SolveResponse:
+    t0 = time.monotonic()
+    ctx = _prepare(req)
+    solver, status, x, conds, errors = _build_and_solve(req, ctx, relax_hard=False)
+    relaxed = False
+    if status == cp_model.INFEASIBLE:
+        relaxed = True
+        solver, status, x, conds, errors = _build_and_solve(req, ctx, relax_hard=True)
+    if status not in (cp_model.OPTIMAL, cp_model.FEASIBLE):
+        return SolveResponse(
+            status="INFEASIBLE" if status == cp_model.INFEASIBLE else "NO_SOLUTION", relaxed_hard=relaxed,
+            solve_seconds=round(time.monotonic() - t0, 3), assignments=[],
+            unassigned_shift_ids=[s.id for s in ctx.shifts], violations=[], rule_errors=errors, employees=[],
+            warnings=ctx.warnings,
+        )
+    best = _result(ctx, solver, x, conds)
+    optimal = status == cp_model.OPTIMAL
+    seen = [_changed(ctx, solver, x)]
+    alternatives: list[SolveAlternative] = []
+    for _ in range(req.alternatives):
+        if not seen[-1]:
+            break  # nessun cambio da evitare: non ci sono scenari diversi da proporre
+        s2, st2, x2, c2, _e = _build_and_solve(req, ctx, relax_hard=relaxed, exclude=seen)
+        if st2 not in (cp_model.OPTIMAL, cp_model.FEASIBLE):
+            break
+        alternatives.append(SolveAlternative(**_result(ctx, s2, x2, c2)))
+        seen.append(_changed(ctx, s2, x2))
+    return SolveResponse(
+        status="OPTIMAL" if optimal else "FEASIBLE",
+        relaxed_hard=relaxed,
+        solve_seconds=round(time.monotonic() - t0, 3),
+        rule_errors=errors,
         warnings=list(dict.fromkeys(ctx.warnings)),
+        alternatives=alternatives,
+        **best,
     )
 
 

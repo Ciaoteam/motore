@@ -272,3 +272,54 @@ def test_competenza_preferibile_premia_chi_la_possiede():
         settings={"fairness_weight": 0},
     ))
     assert r.assignments[0].employee_id == "bea"
+
+
+# ── cambiare una settimana già fatta ────────────────────────────────────────
+
+
+def cur(who, d, start="18:00", end="23:00", role="Cameriere", ref=None, cost=50):
+    return {"employee_id": who, "date": d, "start": start, "end": end, "role": role, "ref": ref, "move_cost": cost}
+
+
+def test_meno_cambi_possibili():
+    # Anna, Bea e Carla possono fare tutto; la settimana attuale va bene: non cambia niente.
+    week = [cur("anna", MON, ref="s1"), cur("bea", TUE, ref="s2"), cur("carla", WED, ref="s3")]
+    r = solve(req(employees=[emp("anna"), emp("bea"), emp("carla")],
+                  requirements=[need(MON), need(TUE), need(WED)], current_assignments=week))
+    assert r.changes == 0
+    assert {(a.ref, a.employee_id) for a in r.assignments} == {("s1", "anna"), ("s2", "bea"), ("s3", "carla")}
+
+
+def test_un_giorno_libero_sposta_solo_quel_turno():
+    # Bea non può più martedì: cambia solo martedì, il resto resta com'è.
+    week = [cur("anna", MON, ref="s1"), cur("bea", TUE, ref="s2"), cur("carla", WED, ref="s3")]
+    r = solve(req(employees=[emp("anna"), emp("bea", unavailable=[{"date": TUE}]), emp("carla")],
+                  requirements=[need(MON), need(TUE), need(WED)], current_assignments=week, alternatives=2))
+    assert r.changes == 1
+    tue = next(a for a in r.assignments if a.ref == "s2")
+    assert tue.current_employee_id == "bea" and tue.employee_id in ("anna", "carla")
+    # Scenari: l'altra persona che può coprire martedì; poi non c'è altro modo senza più cambi.
+    assert r.alternatives
+    alt_tue = next(a for a in r.alternatives[0].assignments if a.ref == "s2")
+    assert alt_tue.employee_id not in (tue.employee_id, "bea")
+
+
+def test_turno_attuale_senza_posto_torna_in_dropped():
+    r = solve(req(employees=[emp("anna")], requirements=[need(MON)],
+                  current_assignments=[cur("anna", MON, ref="s1"), cur("anna", TUE, ref="s2")]))
+    assert r.dropped_refs == ["s2"] and r.changes == 1
+
+
+def test_persona_da_chiedere_solo_se_serve():
+    # Martedì nessuno è disponibile: Bea si può chiedere; lunedì c'è Anna e Bea non serve.
+    ask = [{"date": MON, "start": "18:00", "end": "23:00"}, {"date": TUE, "start": "18:00", "end": "23:00"}]
+    r = solve(req(employees=[emp("anna", availability=[{"date": MON, "start": "18:00", "end": "23:00"}]),
+                             emp("bea", availability=[], ask_windows=ask)],
+                  requirements=[need(MON), need(TUE)]))
+    got = {(str(a.date), a.employee_id, a.asked) for a in r.assignments}
+    assert got == {(MON, "anna", False), (TUE, "bea", True)}
+    # Senza ask_windows martedì resta scoperto.
+    r2 = solve(req(employees=[emp("anna", availability=[{"date": MON, "start": "18:00", "end": "23:00"}]),
+                              emp("bea", availability=[])],
+                   requirements=[need(MON), need(TUE)]))
+    assert len(r2.unassigned_shift_ids) == 1
