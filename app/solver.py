@@ -899,6 +899,20 @@ def _build_and_solve(req: SolveRequest, ctx: _Ctx, *, relax_hard: bool, check_mo
                 elif sa.date != sb.date:
                     # Riposo fra giornate; pranzo e cena dello stesso giorno no.
                     model.Add(x[(a, e)] + x[(b, e)] <= 1)
+        # I turni già lavorati prima del periodo (storico) contano per riposo e
+        # sovrapposizioni: chi chiude domenica alle 4 non apre lunedì alle 7.
+        for h in ctx.history:
+            if h.pinned != e:
+                continue
+            for i in idxs:
+                s = ctx.shifts[i]
+                if s.pinned == e:
+                    continue
+                if _overlaps((s.start, s.end), (h.start, h.end)):
+                    if not allow_overlap:
+                        model.Add(x[(i, e)] == 0)
+                elif s.date != h.date and s.start < h.end + rest and h.start < s.end + rest:
+                    model.Add(x[(i, e)] == 0)
         per_day: dict[date, list] = defaultdict(list)
         for i in idxs:
             per_day[ctx.shifts[i].date].append(x[(i, e)])
@@ -1292,11 +1306,11 @@ def gap_candidates(req: GapCandidatesRequest) -> GapCandidatesResponse:
     sreq = SolveRequest(week_start=req.week_start, horizon_days=req.horizon_days, settings=req.settings,
                         employees=req.employees, requirement_rules=req.requirement_rules,
                         requirements=req.requirements, need_rules=req.need_rules, events=req.events,
-                        fixed_assignments=req.fixed_assignments)
+                        fixed_assignments=req.fixed_assignments, history=req.history)
     ctx = _prepare(sreq)
     st, flt = req.settings, req.candidate_filter
     current: dict[str, list[_Shift]] = defaultdict(list)
-    for s in ctx.shifts:
+    for s in [*ctx.shifts, *ctx.history]:
         if s.pinned in ctx.emp_by_id:
             current[s.pinned].append(s)
 
