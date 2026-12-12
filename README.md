@@ -192,8 +192,10 @@ chiedere l'impossibile), `is_holiday(d)`, `holiday_name(d)`, `easter(anno)`,
 `ceil_div(a, b)`.
 
 ```python
-# "massimo 2 domeniche al mese per Giorgia" (con lo storico del mese)
-hard(past("Giorgia", since=month_start(week_start), days=[6]) + days_worked("Giorgia", days=[6]) <= 2)
+# "massimo 2 domeniche al mese per Giorgia" (con lo storico; ogni mese a sé: una settimana può stare a cavallo di due mesi)
+for m in {month_start(d) for d in dates if d.weekday() == 6}:
+    domeniche = [d for d in dates if d.weekday() == 6 and month_start(d) == m]
+    hard(past("Giorgia", since=m, days=[6]) + days_worked("Giorgia", dates=domeniche) <= 2)
 
 # "Marco almeno 4 turni, se la disponibilità lo permette"
 hard(works("Marco") >= min(4, can_work("Marco")))

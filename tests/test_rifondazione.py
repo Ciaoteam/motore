@@ -127,8 +127,26 @@ def test_solve_usa_il_fabbisogno_da_codice_e_riporta_gli_errori():
 # ── storico e validità ──────────────────────────────────────────────────────
 
 
+PER_MESE = """for m in {{month_start(d) for d in dates if d.weekday() == 6}}:
+    domeniche = [d for d in dates if d.weekday() == 6 and month_start(d) == m]
+    hard(past("anna", since=m, days=[6]) + days_worked("anna", dates=domeniche) <= {n})"""
+
+
+def test_domenica_del_mese_nuovo_nella_settimana_a_cavallo():
+    # Settimana 28 dicembre - 3 gennaio: due domeniche a dicembre nello storico, il 3 gennaio è la prima di gennaio.
+    history = [{"employee_id": "anna", "date": d, "start": "18:00", "end": "23:00", "role": "Sala"}
+               for d in ("2026-12-20", "2026-12-27")]
+    r = solve(SolveRequest.model_validate({
+        "week_start": "2026-12-28", "time_limit_seconds": 5, "employees": [emp("anna")], "requirement_rules": GRID,
+        "history": history, "rules": [{"id": "dom", "label": "max 1 domenica", "code": PER_MESE.format(n=1), "about": ["anna"]}],
+    }))
+    sunday = [a for a in r.assignments if str(a.date) == "2027-01-03"]
+    assert sunday and sunday[0].employee_id == "anna"
+    assert r.violations == []
+
+
 def test_massimo_due_domeniche_al_mese_con_lo_storico():
-    code = 'hard(past("anna", since=month_start(week_start), days=[6]) + days_worked("anna", days=[6]) <= 2)'
+    code = PER_MESE.format(n=2)
     history = [{"employee_id": "anna", "date": d, "start": "18:00", "end": "23:00", "role": "Sala"}
                for d in ("2026-12-06", "2026-12-13")]
     r = solve(SolveRequest.model_validate({
