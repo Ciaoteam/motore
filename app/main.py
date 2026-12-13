@@ -49,7 +49,11 @@ app = FastAPI(
 # (al massimo 10 minuti) e dopo ogni calcolo la memoria torna al sistema.
 JOB_TTL_SECONDS = 600
 MAX_JOBS = 50
-_executor = ThreadPoolExecutor(max_workers=int(os.environ.get("SOLVER_WORKERS", "2")))
+# Due file: i calcoli brevi (una prova chiesta in chat, tetto ≤ QUICK_LIMIT_SECONDS)
+# non aspettano dietro le generazioni intere della settimana.
+QUICK_LIMIT_SECONDS = 60
+_executor = ThreadPoolExecutor(max_workers=int(os.environ.get("SOLVER_WORKERS", "4")))
+_quick_executor = ThreadPoolExecutor(max_workers=int(os.environ.get("SOLVER_QUICK_WORKERS", "2")))
 _jobs: dict[str, dict] = {}
 _jobs_lock = threading.Lock()
 
@@ -83,7 +87,8 @@ class JobCreated(BaseModel):
 
 class JobState(BaseModel):
     job_id: str
-    status: Literal["SOLVING", "DONE", "FAILED"]
+    # QUEUED: in fila, il calcolo non è ancora partito (il tempo del chiamante conta da SOLVING).
+    status: Literal["QUEUED", "SOLVING", "DONE", "FAILED"]
     result: Optional[SolveResponse] = None
     error: Optional[str] = None
 
@@ -92,9 +97,9 @@ def _gc_jobs() -> None:
     now = time.time()
     with _jobs_lock:
         # Un calcolo in corso non si cancella mai: scade solo il risultato, dopo la fine.
-        for k in [k for k, v in _jobs.items() if v["status"] != "SOLVING" and now - v.get("finished", v["created"]) > JOB_TTL_SECONDS]:
+        for k in [k for k, v in _jobs.items() if v["status"] in ("DONE", "FAILED") and now - v.get("finished", v["created"]) > JOB_TTL_SECONDS]:
             del _jobs[k]
-        done = sorted((v["created"], k) for k, v in _jobs.items() if v["status"] != "SOLVING")
+        done = sorted((v["created"], k) for k, v in _jobs.items() if v["status"] in ("DONE", "FAILED"))
         for _, k in done[: max(0, len(_jobs) - MAX_JOBS)]:
             del _jobs[k]
 
@@ -112,6 +117,8 @@ def _release_memory() -> None:
 
 
 def _run_job(job_id: str, req: SolveRequest) -> None:
+    with _jobs_lock:
+        _jobs[job_id].update(status="SOLVING", started=time.time())
     try:
         res = solver.solve(req)
         with _jobs_lock:
@@ -129,8 +136,9 @@ def create_job(req: SolveRequest) -> JobCreated:
     _gc_jobs()
     job_id = uuid.uuid4().hex
     with _jobs_lock:
-        _jobs[job_id] = {"status": "SOLVING", "created": time.time(), "result": None, "error": None}
-    _executor.submit(_run_job, job_id, req)
+        _jobs[job_id] = {"status": "QUEUED", "created": time.time(), "result": None, "error": None}
+    quick = req.time_limit_seconds is not None and req.time_limit_seconds <= QUICK_LIMIT_SECONDS
+    (_quick_executor if quick else _executor).submit(_run_job, job_id, req)
     return JobCreated(job_id=job_id)
 
 
@@ -138,7 +146,7 @@ def create_job(req: SolveRequest) -> JobCreated:
 def get_job(job_id: str) -> JobState:
     with _jobs_lock:
         job = _jobs.get(job_id)
-        if job is not None and job["status"] != "SOLVING":
+        if job is not None and job["status"] in ("DONE", "FAILED"):
             del _jobs[job_id]  # consegnato: non serve tenerlo
     if job is None:
         raise HTTPException(status_code=404, detail="job non trovato (già letto, scaduto dopo 10 minuti o mai creato)")
