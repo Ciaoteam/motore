@@ -104,6 +104,10 @@ def _contains(slot: dict, d: date, start: str, end: str, role: str) -> bool:
     return a <= x and y <= b and (x, y) != (a, b)
 
 
+# Uno spezzato ha una pausa vera fra i due turni.
+SPLIT_BREAK_MINUTES = 60
+
+
 def _label(m: int) -> str:
     """Minuti assoluti → "HH:MM" del giorno."""
     m %= DAY
@@ -997,7 +1001,12 @@ def _build_and_solve(req: SolveRequest, ctx: _Ctx, *, relax_hard: bool, check_mo
                     if not allow_overlap:
                         model.Add(x[(a, e)] + x[(b, e)] <= 1)
                 elif sa.date != sb.date:
-                    # Riposo fra giornate; pranzo e cena dello stesso giorno no.
+                    # Riposo fra giornate.
+                    model.Add(x[(a, e)] + x[(b, e)] <= 1)
+                elif max(sa.end, sb.end) - sa.start > DAY - rest:
+                    # Stessa giornata senza il riposo in mezzo: il riposo va garantito anche nelle sue 24 ore,
+                    # quindi dall'inizio del primo turno alla fine dell'ultimo al massimo 24 ore meno il riposo
+                    # (11 ore → 13): uno spezzato 11-15 + 19-23 sì, un 07-15 + 15-23 no.
                     model.Add(x[(a, e)] + x[(b, e)] <= 1)
         # I turni già lavorati prima del periodo (storico) contano per riposo e
         # sovrapposizioni: chi chiude domenica alle 4 non apre lunedì alle 7.
@@ -1013,17 +1022,31 @@ def _build_and_solve(req: SolveRequest, ctx: _Ctx, *, relax_hard: bool, check_mo
                         model.Add(x[(i, e)] == 0)
                 elif s.date != h.date and s.start < h.end + rest and h.start < s.end + rest:
                     model.Add(x[(i, e)] == 0)
-        per_day: dict[date, list] = defaultdict(list)
+        per_day: dict[date, list[int]] = defaultdict(list)
         for i in idxs:
-            per_day[ctx.shifts[i].date].append(x[(i, e)])
-        for vs in per_day.values():
+            per_day[ctx.shifts[i].date].append(i)
+        for day_idxs in per_day.values():
+            vs = [x[(i, e)] for i in day_idxs]
             if len(vs) > max_day:
                 model.Add(sum(vs) <= max_day)
-            if len(vs) > 1 and st.split_shift_weight:
-                # Turni oltre il primo nella giornata: evitati (peso positivo) o cercati (negativo).
+            if len(vs) < 2 or not st.split_shift_weight:
+                continue
+            if st.split_shift_weight > 0:
+                # Evitato: ogni turno oltre il primo nella giornata costa.
                 works_day = model.NewBoolVar("")
                 model.AddMaxEquality(works_day, vs)
                 penalties.append((sum(vs) - works_day, st.split_shift_weight))
+            else:
+                # Cercato: vale solo uno spezzato vero, due turni con una pausa in mezzo (due turni
+                # attaccati sono una giornata lunga, non uno spezzato).
+                for pos, a in enumerate(day_idxs):
+                    for b in day_idxs[pos + 1:]:
+                        sa, sb = ctx.shifts[a], ctx.shifts[b]
+                        if sb.start - sa.end < SPLIT_BREAK_MINUTES and sa.start - sb.end < SPLIT_BREAK_MINUTES:
+                            continue
+                        both = model.NewBoolVar("")
+                        model.AddMultiplicationEquality(both, [x[(a, e)], x[(b, e)]])
+                        penalties.append((both, st.split_shift_weight))
 
     # Ogni regola gira prima su un modello di prova: nel modello vero entrano
     # solo le regole eseguite per intero (CP-SAT non toglie i vincoli già

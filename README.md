@@ -95,8 +95,8 @@ Schemi completi e prova interattiva su `/docs`. Se è impostata la variabile
 - il ruolo del turno è fra i ruoli della persona; la competenza "required" è posseduta;
 - il turno è interamente dentro `availability` (null = sempre disponibile, `[]` = mai) e fuori da `unavailable`; con `settings.short_shift_min_minutes` > 0 (lo sceglie il titolare) chi è disponibile solo per una parte di un posto può prenderne la parte più lunga, se dura almeno tanto: vale la parte che copre, chi lo copre intero vince, e l'assegnazione esce con l'orario vero (`start`/`end`) e quello del posto (`slot_start`/`slot_end`);
 - niente turni sovrapposti, salvo `allow_overlap` (per tutti in `settings` o per persona);
-- riposo minimo **fra una giornata e la successiva** (`min_rest_minutes`, per tutti o per persona); pranzo e cena dello stesso giorno non ne sono soggetti;
-- al massimo `max_shifts_per_day` turni al giorno (default 2 = spezzato ammesso; 1 per chi non lo fa). `split_shift_weight` dice come lo vuole il titolare: positivo lo evita (default 30), 0 indifferente, negativo lo cerca;
+- riposo minimo (`min_rest_minutes`, per tutti o per persona) **fra una giornata e la successiva**, e anche dentro la giornata: dall'inizio del primo turno alla fine dell'ultimo al massimo 24 ore meno il riposo (11 ore → 13: uno spezzato 11-15 + 19-23 sì, 07-15 + 15-23 no);
+- al massimo `max_shifts_per_day` turni al giorno (default 2 = spezzato ammesso; 1 per chi non lo fa). `split_shift_weight` dice come lo vuole il titolare: positivo lo evita (default 30), 0 indifferente, negativo lo cerca (solo gli spezzati veri, con almeno un'ora di pausa: due turni attaccati sono una giornata lunga);
 - i turni esistenti restano alla loro persona; `auto_assign: false` (tappabuchi) = mai assegnato dal motore.
 
 Se le regole `hard` non stanno insieme, il motore risolve di nuovo trattandole

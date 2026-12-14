@@ -129,3 +129,35 @@ def test_accorciato_gia_in_settimana_occupa_il_suo_posto():
     r2 = solve(req(employees=[from19(), emp("bea")], requirements=[need(MON)], current_assignments=cur, horizon_days=1,
                    settings={"short_shift_min_minutes": 120}))
     assert len(r2.assignments) == 1
+
+
+# ── riposo dentro la giornata ───────────────────────────────────────────────
+
+
+def test_due_turni_lunghi_attaccati_non_alla_stessa_persona():
+    reqs = [need(MON, "07:00", "15:00"), need(MON, "15:00", "23:00")]
+    r = solve(req(employees=[emp("anna")], requirements=reqs, horizon_days=1,
+                  settings={"split_shift_weight": -30, "min_rest_minutes": 660}))
+    assert len([a for a in r.assignments if a.employee_id == "anna"]) == 1
+
+
+def test_spezzato_con_riposo_rispettato_si():
+    reqs = [need(MON, "11:00", "15:00"), need(MON, "19:00", "23:00")]
+    r = solve(req(employees=[emp("anna")], requirements=reqs, horizon_days=1, settings={"min_rest_minutes": 660}))
+    assert len([a for a in r.assignments if a.employee_id == "anna"]) == 2
+
+
+def test_giornata_lunga_segue_il_riposo_della_persona():
+    reqs = [need(MON, "08:00", "14:00"), need(MON, "17:00", "23:00")]  # 15 ore dall'inizio alla fine
+    base = solve(req(employees=[emp("anna")], requirements=reqs, horizon_days=1, settings={"min_rest_minutes": 660}))
+    assert len([a for a in base.assignments if a.employee_id == "anna"]) == 1
+    short_rest = solve(req(employees=[emp("anna", min_rest_minutes=540)], requirements=reqs, horizon_days=1,
+                           settings={"min_rest_minutes": 660}))
+    assert len([a for a in short_rest.assignments if a.employee_id == "anna"]) == 2
+
+
+def test_preferire_lo_spezzato_non_premia_i_turni_attaccati():
+    reqs = [need(MON, "10:00", "14:00"), need(MON, "14:00", "18:00")]
+    r = solve(req(employees=[emp("anna"), emp("bea")], requirements=reqs, horizon_days=1,
+                  settings={"split_shift_weight": -30, "fairness_weight": 1}))
+    assert len({a.employee_id for a in r.assignments}) == 2
