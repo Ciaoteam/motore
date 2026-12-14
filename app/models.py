@@ -88,6 +88,11 @@ class _Need(BaseModel):
     skill_headcount: int = Field(default=1, ge=0, description="Di cui N con la competenza (≤ headcount).")
     skill_strength: Literal["required", "preferred"] = "required"
     priority: int = Field(default=1, ge=1, le=100)
+    weight: Optional[int] = Field(
+        default=None, ge=1, le=1000,
+        description="Posti «se possibile»: ognuno vale weight (sulla scala delle preferenze, 10 leggero … 100 forte) "
+        "invece di essere un posto da coprire; se resta vuoto non è un buco. Si sommano sempre (come add).",
+    )
 
     @model_validator(mode="after")
     def _set_not_negative(self):
@@ -143,7 +148,14 @@ class Settings(BaseModel):
         default=2, ge=1, le=4, description="Turni al giorno per persona: 2 permette lo spezzato (pranzo + cena)."
     )
     split_shift_weight: int = Field(
-        default=30, ge=0, le=100000, description="Penalità per ogni secondo turno nella stessa giornata."
+        default=30, ge=-1000, le=100000,
+        description="Peso di ogni secondo turno nella stessa giornata (spezzato): positivo lo evita, 0 indifferente, "
+        "negativo lo preferisce.",
+    )
+    short_shift_min_minutes: int = Field(
+        default=0, ge=0, le=24 * 60,
+        description="Turni accorciati: chi è disponibile solo per una parte di un posto può prenderlo per quella parte, "
+        "se dura almeno tanto (0 = mai). Vale come la parte del posto che copre.",
     )
     allow_overlap: bool = Field(default=False, description="true = turni sovrapposti ammessi per tutti.")
     preferred_skill_weight: int = Field(
@@ -299,6 +311,11 @@ class Assignment(BaseModel):
         default=None, description="Chi ha questo posto ora (current_assignments): diverso da employee_id = cambio."
     )
     asked: bool = Field(default=False, description="true = messo in una ask_window: serve il suo sì.")
+    slot_start: Optional[str] = Field(
+        default=None, description="Turno accorciato: l'orario del posto (start/end sono quelli che fa davvero)."
+    )
+    slot_end: Optional[str] = None
+    optional: bool = Field(default=False, description="Posto «se possibile» (coperto: gli scoperti non sono elencati).")
 
 
 class Violation(BaseModel):
@@ -407,6 +424,7 @@ class ResolvedRequirement(BaseModel):
     required_skill: Optional[str] = None
     skill_headcount: int = 1
     skill_strength: str = "required"
+    optional: int = Field(default=0, description="Posti in più «se possibile» (need(..., weight=)): non sono buchi.")
 
 
 class RequirementsResolveRequest(BaseModel):

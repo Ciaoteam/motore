@@ -26,7 +26,7 @@ import os
 import threading
 import time
 from collections import defaultdict
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import date, timedelta
 from typing import Optional
 
@@ -95,6 +95,39 @@ def _merge(intervals: list[tuple[int, int]]) -> list[tuple[int, int]]:
     return [(a, b) for a, b in out]
 
 
+def _contains(slot: dict, d: date, start: str, end: str, role: str) -> bool:
+    """Il turno (accorciato) sta dentro il posto: stessa data e ruolo, orario compreso."""
+    if slot["date"] != d or _norm(slot["role"]) != _norm(role):
+        return False
+    a, b = _span(slot["start"], slot["end"])
+    x, y = _span(start, end)
+    return a <= x and y <= b and (x, y) != (a, b)
+
+
+def _label(m: int) -> str:
+    """Minuti assoluti → "HH:MM" del giorno."""
+    m %= DAY
+    return f"{m // 60:02d}:{m % 60:02d}"
+
+
+def _pieces(slot: tuple[int, int], allowed, blocked) -> list[tuple[int, int]]:
+    """Le parti del posto dentro la disponibilità (None = tutta) e fuori dalle assenze."""
+    parts = [slot] if allowed is None else [
+        (max(a, slot[0]), min(b, slot[1])) for a, b in allowed if min(b, slot[1]) > max(a, slot[0])]
+    for u0, u1 in blocked:
+        nxt = []
+        for a, b in parts:
+            if u1 <= a or u0 >= b:
+                nxt.append((a, b))
+                continue
+            if u0 > a:
+                nxt.append((a, u0))
+            if u1 < b:
+                nxt.append((u1, b))
+        parts = nxt
+    return parts
+
+
 # ── Dati preparati ──────────────────────────────────────────────────────────
 
 
@@ -118,6 +151,8 @@ class _Shift:
     category: str
     current: Optional[str] = None  # chi ha il posto ora (current_assignments)
     move_cost: int = 0
+    optional: Optional[int] = None  # posto «se possibile»: quanto vale coperto
+    parent: Optional[int] = None  # turno accorciato: l'indice del posto che copre in parte
 
     @property
     def minutes(self) -> int:
@@ -136,6 +171,7 @@ class _Ctx:
     warnings: list[str] = field(default_factory=list)
     history: list["_Shift"] = field(default_factory=list)
     need_errors: list = field(default_factory=list)
+    kids: dict[int, list[int]] = field(default_factory=dict)  # posto → i suoi turni accorciati
 
     @property
     def emp_ids(self) -> list[str]:
@@ -175,6 +211,17 @@ def resolve_with_code(week_start: Optional[date], horizon_days: int, requirement
     def apply(d: date, n) -> None:
         key = _slot_key(d, n.start, n.end, n.role)
         cur = slots.get(key)
+        weight = getattr(n, "weight", None)
+        if weight:
+            # Posti «se possibile»: si aggiungono alla fascia, senza toccare quanti ne servono.
+            if cur is None:
+                cur = slots[key] = dict(
+                    date=d, start=n.start, end=n.end, role=n.role, headcount=0,
+                    required_skill=n.required_skill, skill_headcount=n.skill_headcount,
+                    skill_strength=n.skill_strength, priority=n.priority, optional=[],
+                )
+            cur.setdefault("optional", []).extend([int(weight)] * max(0, n.headcount))
+            return
         if n.mode == "set" or cur is None:
             prev = 0 if cur is None else cur["headcount"]
             slots[key] = dict(
@@ -182,6 +229,7 @@ def resolve_with_code(week_start: Optional[date], horizon_days: int, requirement
                 headcount=n.headcount if n.mode == "set" else prev + n.headcount,
                 required_skill=n.required_skill, skill_headcount=n.skill_headcount,
                 skill_strength=n.skill_strength, priority=n.priority,
+                optional=[] if cur is None else cur.get("optional", []),
             )
         else:
             cur["headcount"] += n.headcount
@@ -278,13 +326,16 @@ class _NeedApi:
         self.events = [EventView(e) for e in events if e.date in set(dates)]
         self.slots, self.ops = slots, ops
 
-    def need(self, day, start, end, role, n, skill=None, skill_n=1, strength="required", mode="add", priority=1):
-        """Aggiunge (mode="add") o fissa (mode="set") n persone di un ruolo in una fascia di quel giorno."""
+    def need(self, day, start, end, role, n, skill=None, skill_n=1, strength="required", mode="add", priority=1,
+             weight=None):
+        """Aggiunge (mode="add") o fissa (mode="set") n persone di un ruolo in una fascia di quel giorno.
+        weight = posti «se possibile»: valgono quanto una preferenza di quel peso, vuoti non sono buchi."""
         if not isinstance(day, date):
             raise sandbox.RuleRejected("need(): il primo argomento è una data (es. un elemento di dates o e.date)")
         r = Requirement.model_validate(dict(
             date=day, start=start, end=end, role=role, headcount=int(n), mode=mode, required_skill=skill,
             skill_headcount=int(skill_n), skill_strength=strength, priority=int(priority),
+            weight=None if weight is None else int(weight),
         ))
         if day in self._active:
             self.ops.append(lambda apply, r=r: apply(r.date, r))
@@ -305,6 +356,7 @@ class _NeedApi:
                     continue
                 if _overlaps(_span(v["start"], v["end"]), win):
                     v["headcount"] = 0
+                    v["optional"] = []
         self.ops.append(op)
 
     def base(self, day, role=None) -> list[SlotView]:
@@ -339,16 +391,25 @@ def _prepare(req: SolveRequest) -> _Ctx:
                 skill=r["required_skill"] if n < with_skill else None, strength=r["skill_strength"],
                 pinned=None, fixed=False, priority=r["priority"], ref=None,
             ))
+        for n, w in enumerate(r.get("optional", [])):
+            raw.append(dict(
+                id=f"opt:{r['date']}:{r['start']}-{r['end']}:{r['role']}:{n + 1}",
+                date=r["date"], start=r["start"], end=r["end"], role=r["role"], skill=None, strength="required",
+                pinned=None, fixed=False, priority=1, ref=None, optional=w,
+            ))
     # Un turno esistente occupa il posto corrispondente (stessa data, orario e
     # ruolo; a parità quello con la stessa competenza): niente doppia copertura.
     # Fuori dalle date pianificate resta comunque come contesto (ore, riposi).
     for k, f in enumerate(req.fixed_assignments):
         key = _slot_key(f.date, f.start, f.end, f.role)
         free = [s for s in raw if s["pinned"] is None and _slot_key(s["date"], s["start"], s["end"], s["role"]) == key]
+        free.sort(key=lambda s: s.get("optional") is not None)  # prima i posti che servono
         same = [s for s in free if s["skill"] and f.required_skill and _norm(s["skill"]) == _norm(f.required_skill)]
-        target = (same or free or [None])[0]
+        # Un turno accorciato occupa il posto che lo contiene, col suo orario.
+        inside = [s for s in raw if s["pinned"] is None and _contains(s, f.date, f.start, f.end, f.role)]
+        target = (same or free or inside or [None])[0]
         if target is not None:
-            target.update(pinned=f.employee_id, fixed=True, ref=f.ref)
+            target.update(pinned=f.employee_id, fixed=True, ref=f.ref, start=f.start, end=f.end)
         else:
             raw.append(dict(id=f"fixed:{f.ref or k + 1}", date=f.date, start=f.start, end=f.end, role=f.role,
                             skill=f.required_skill, strength="required", pinned=f.employee_id, fixed=True,
@@ -361,10 +422,13 @@ def _prepare(req: SolveRequest) -> _Ctx:
         key = _slot_key(c.date, c.start, c.end, c.role)
         free = [s for s in raw if s["pinned"] is None and s.get("current") is None
                 and _slot_key(s["date"], s["start"], s["end"], s["role"]) == key]
+        free.sort(key=lambda s: s.get("optional") is not None)
         same = [s for s in free if s["skill"] and c.required_skill and _norm(s["skill"]) == _norm(c.required_skill)]
-        target = (same or free or [None])[0] if plan is None or c.date in plan else None
+        inside = [s for s in raw if s["pinned"] is None and s.get("current") is None
+                  and _contains(s, c.date, c.start, c.end, c.role)]
+        target = (same or free or inside or [None])[0] if plan is None or c.date in plan else None
         if target is not None:
-            target.update(current=c.employee_id, move_cost=c.move_cost, ref=c.ref)
+            target.update(current=c.employee_id, move_cost=c.move_cost, ref=c.ref, start=c.start, end=c.end)
         else:
             raw.append(dict(id=f"fixed:{c.ref or 'cur' + str(k + 1)}", date=c.date, start=c.start, end=c.end,
                             role=c.role, skill=c.required_skill, strength="required", pinned=c.employee_id,
@@ -393,7 +457,7 @@ def _prepare(req: SolveRequest) -> _Ctx:
             required_skill=_norm(s["skill"]) if s["skill"] else None, skill_strength=s["strength"],
             pinned=s["pinned"], fixed=s["fixed"], priority=s["priority"], ref=s["ref"],
             category="MORNING" if _hm(s["start"]) < cutoff else "EVENING",
-            current=s.get("current"), move_cost=s.get("move_cost", 0),
+            current=s.get("current"), move_cost=s.get("move_cost", 0), optional=s.get("optional"),
         )
 
     for s in raw:
@@ -405,6 +469,8 @@ def _prepare(req: SolveRequest) -> _Ctx:
             ref=h.ref,
         )))
 
+    short_min = req.settings.short_shift_min_minutes
+    variants: list[tuple[_Shift, str]] = []
     for e in req.employees:
         roles = {_norm(r) for r in e.roles}
         skills = {_norm(k) for k in e.skills}
@@ -412,10 +478,10 @@ def _prepare(req: SolveRequest) -> _Ctx:
         ask = _merge([ctx.tw(w) for w in e.ask_windows])
         unavail = [ctx.tw(w) for w in e.unavailable]
         for i, s in enumerate(ctx.shifts):
-            ok = e.auto_assign and s.role in roles
-            if ok and s.required_skill and s.skill_strength == "required":
-                ok = s.required_skill in skills
-            asked = False
+            fits = e.auto_assign and s.role in roles
+            if fits and s.required_skill and s.skill_strength == "required":
+                fits = s.required_skill in skills
+            ok, asked = fits, False
             if ok and avail is not None and not any(a <= s.start and s.end <= b for a, b in avail):
                 # Fuori dalla sua disponibilità: solo dove l'app ha detto che gli si può chiedere.
                 asked = any(a <= s.start and s.end <= b for a, b in ask)
@@ -425,12 +491,32 @@ def _prepare(req: SolveRequest) -> _Ctx:
             ctx.eligible[(i, e.id)] = ok
             if ok and asked:
                 ctx.asked.add((i, e.id))
+            # Disponibile solo per una parte del posto: può prenderne la parte più lunga, se il titolare
+            # accetta turni accorciati (short_shift_min_minutes) e la parte dura abbastanza.
+            if fits and not ok and short_min and not s.pinned:
+                piece = max(_pieces((s.start, s.end), avail, unavail), key=lambda p: p[1] - p[0], default=None)
+                if piece and short_min <= piece[1] - piece[0] < s.minutes:
+                    a, b = piece
+                    variants.append((replace(
+                        s, id=f"{s.id}~{e.id}", start=a, end=b, start_label=_label(a), end_label=_label(b),
+                        category="MORNING" if a % DAY < cutoff else "EVENING", parent=i, current=None, move_cost=0,
+                    ), e.id))
+    for v, eid in variants:
+        j = len(ctx.shifts)
+        ctx.shifts.append(v)
+        ctx.kids.setdefault(v.parent, []).append(j)
+        for e in req.employees:
+            ctx.eligible[(j, e.id)] = e.id == eid
 
     for s in ctx.shifts:
         if s.pinned and s.pinned not in ctx.emp_by_id:
             ctx.warnings.append(f"{s.id}: persona del turno esistente sconosciuta ({s.pinned}), posto lasciato scoperto")
     for i, s in enumerate(ctx.shifts):
+        if s.parent is not None or s.optional is not None:
+            continue
         if not s.pinned and not any(ctx.eligible[(i, e)] for e in ctx.emp_ids):
+            if any(ctx.eligible[(j, e)] for j in ctx.kids.get(i, []) for e in ctx.emp_ids):
+                continue  # c'è chi può farne una parte
             ctx.warnings.append(
                 f"{s.date} {s.start_label}-{s.end_label} {s.role_label}: nessuna persona ammissibile "
                 "(ruolo, competenza o disponibilità)"
@@ -586,7 +672,7 @@ class _RuleApi:
 
     def shifts_where(self, **kw) -> list[ShiftView]:
         f = self._filters(kw)
-        return [v for v, s in zip(self.views, self.ctx.shifts) if self._match(s, f)]
+        return [v for v, s in zip(self.views, self.ctx.shifts) if s.parent is None and self._match(s, f)]
 
     def employees_where(self, role=None, skill=None) -> list[EmployeeView]:
         out = [self.emps[e] for e in self._many(None)]
@@ -597,15 +683,19 @@ class _RuleApi:
         return out
 
     # ── espressioni sulle assegnazioni ──
+    def _slot(self, shift: ShiftView) -> list[int]:
+        """Il posto e i suoi turni accorciati."""
+        i = next((k for k, s in enumerate(self.ctx.shifts) if s.id == shift.id), None)
+        return [] if i is None else [i, *self.ctx.kids.get(i, [])]
+
     def assigned(self, shift: ShiftView, who):
         eid = self._emp_id(who)
-        i = next((k for k, s in enumerate(self.ctx.shifts) if s.id == shift.id), None)
-        return self.x.get((i, eid), 0) if i is not None else 0
+        return sum(self.x[(k, eid)] for k in self._slot(shift) if (k, eid) in self.x)
 
     def covered(self, shift: ShiftView):
-        """1 se il posto è coperto da qualcuno."""
-        i = next((k for k, s in enumerate(self.ctx.shifts) if s.id == shift.id), None)
-        return sum(v for (k, _e), v in self.x.items() if k == i) if i is not None else 0
+        """1 se il posto è coperto da qualcuno (anche accorciato)."""
+        ks = set(self._slot(shift))
+        return sum(v for (k, _e), v in self.x.items() if k in ks)
 
     def works(self, who=None, **kw):
         f = self._filters(kw)
@@ -867,12 +957,22 @@ def _build_and_solve(req: SolveRequest, ctx: _Ctx, *, relax_hard: bool, check_mo
                 if (i, e) in x:
                     model.Add(x[(i, e)] == (1 if e == s.pinned else 0))
 
+    # Un posto lo prende una persona sola, intero o accorciato. Coperto vale coverage_weight × priority
+    # (un posto «se possibile» vale il suo peso); accorciato, la parte che copre.
     covered = []
     for i, s in enumerate(ctx.shifts):
-        vs = [x[(i, e)] for e in ctx.emp_ids if (i, e) in x]
-        if vs:
-            model.Add(sum(vs) <= 1)
-            covered.append((sum(vs), st.coverage_weight * s.priority))
+        if s.parent is not None:
+            continue
+        full = [x[(i, e)] for e in ctx.emp_ids if (i, e) in x]
+        part = [(j, x[(j, e)]) for j in ctx.kids.get(i, []) for e in ctx.emp_ids if (j, e) in x]
+        if not full and not part:
+            continue
+        model.Add(sum(full) + sum(v for _, v in part) <= 1)
+        value = s.optional if s.optional is not None else st.coverage_weight * s.priority
+        if full:
+            covered.append((sum(full), value))
+        for j, v in part:
+            covered.append((v, value * ctx.shifts[j].minutes // max(1, s.minutes)))
 
     by_emp: dict[str, list[int]] = defaultdict(list)
     for (i, e) in x:
@@ -920,9 +1020,10 @@ def _build_and_solve(req: SolveRequest, ctx: _Ctx, *, relax_hard: bool, check_mo
             if len(vs) > max_day:
                 model.Add(sum(vs) <= max_day)
             if len(vs) > 1 and st.split_shift_weight:
-                extra = model.NewIntVar(0, len(vs) - 1, "")
-                model.Add(extra >= sum(vs) - 1)
-                penalties.append((extra, st.split_shift_weight))
+                # Turni oltre il primo nella giornata: evitati (peso positivo) o cercati (negativo).
+                works_day = model.NewBoolVar("")
+                model.AddMaxEquality(works_day, vs)
+                penalties.append((sum(vs) - works_day, st.split_shift_weight))
 
     # Ogni regola gira prima su un modello di prova: nel modello vero entrano
     # solo le regole eseguite per intero (CP-SAT non toglie i vincoli già
@@ -1046,14 +1147,14 @@ def _violations(solver, conds: list[_Cond]) -> list[Violation]:
 
 
 def _group_key(s: _Shift) -> tuple:
-    return (s.date, s.start_label, s.end_label, s.role, s.required_skill)
+    return (s.date, s.start_label, s.end_label, s.role, s.required_skill, s.optional is not None)
 
 
 def _groups(ctx: _Ctx) -> dict[tuple, list[int]]:
     """Posti uguali e non fissi: per il motore sono intercambiabili."""
     out: dict[tuple, list[int]] = defaultdict(list)
     for i, s in enumerate(ctx.shifts):
-        if not s.pinned:
+        if not s.pinned and s.parent is None:
             out[_group_key(s)].append(i)
     return out
 
@@ -1132,15 +1233,32 @@ def _result(ctx: _Ctx, solver, x, conds) -> dict:
             evening=sum(1 for s in mine if s.category == "EVENING"),
         ))
     moved = sum(1 for i, s in enumerate(ctx.shifts) if s.current and owner[i] != s.current)
+    # Un posto coperto da un turno accorciato esce col suo orario vero (e quello del posto accanto);
+    # un posto «se possibile» rimasto vuoto non esce: non è un buco.
+    assignments, unassigned = [], []
+    for i, s in enumerate(ctx.shifts):
+        if s.parent is not None:
+            continue
+        who, real = owner[i], s
+        if who is None:
+            j = next((j for j in ctx.kids.get(i, []) if owner[j]), None)
+            if j is not None:
+                who, real = owner[j], ctx.shifts[j]
+        if who is None and s.optional is not None:
+            continue
+        if who is None:
+            unassigned.append(s.id)
+        assignments.append(Assignment(
+            shift_id=s.id, employee_id=who, date=s.date, start=real.start_label, end=real.end_label,
+            role=s.role_label, required_skill=s.skill_label, fixed=s.fixed, ref=s.ref,
+            current_employee_id=s.current, asked=(i, who) in ctx.asked,
+            slot_start=s.start_label if real is not s else None, slot_end=s.end_label if real is not s else None,
+            optional=s.optional is not None,
+        ))
     return dict(
         objective=solver.ObjectiveValue(),
-        assignments=[
-            Assignment(shift_id=s.id, employee_id=owner[i], date=s.date, start=s.start_label, end=s.end_label,
-                       role=s.role_label, required_skill=s.skill_label, fixed=s.fixed, ref=s.ref,
-                       current_employee_id=s.current, asked=(i, owner[i]) in ctx.asked)
-            for i, s in enumerate(ctx.shifts)
-        ],
-        unassigned_shift_ids=[ctx.shifts[i].id for i, o in owner.items() if o is None],
+        assignments=assignments,
+        unassigned_shift_ids=unassigned,
         violations=_violations(solver, conds),
         employees=summary,
         changes=moved,
@@ -1189,7 +1307,7 @@ def solve(req: SolveRequest) -> SolveResponse:
 
 
 def resolve(req: RequirementsResolveRequest) -> list[ResolvedRequirement]:
-    return [ResolvedRequirement(**{k: v for k, v in r.items() if k != "priority"})
+    return [ResolvedRequirement(**{k: v for k, v in r.items() if k not in ("priority", "optional")}, optional=len(r.get("optional", [])))
             for r in resolve_requirements(req.week_start, req.horizon_days, req.requirement_rules, req.requirements)]
 
 
@@ -1399,7 +1517,7 @@ def preview_requirements(req: RequirementsPreviewRequest) -> RequirementsPreview
     out, errors = resolve_with_code(req.week_start, req.horizon_days, req.requirement_rules, req.requirements,
                                     req.need_rules, req.events)
     return RequirementsPreviewResponse(
-        requirements=[ResolvedRequirement(**{k: v for k, v in r.items() if k != "priority"}) for r in out],
+        requirements=[ResolvedRequirement(**{k: v for k, v in r.items() if k not in ("priority", "optional")}, optional=len(r.get("optional", []))) for r in out],
         rule_errors=errors,
     )
 
@@ -1421,7 +1539,7 @@ def check_schedule(req: ScheduleCheckRequest) -> ScheduleCheckResponse:
     violations = _violations(solver, conds) if status in (cp_model.OPTIMAL, cp_model.FEASIBLE) else []
     groups: dict[tuple, int] = {}
     for sh in ctx.shifts:
-        if sh.pinned is None and sh.date in set(ctx.plan_dates):
+        if sh.pinned is None and sh.parent is None and sh.optional is None and sh.date in set(ctx.plan_dates):
             key = (sh.date, sh.start_label, sh.end_label, sh.role_label, sh.skill_label)
             groups[key] = groups.get(key, 0) + 1
     summary = []

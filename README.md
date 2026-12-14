@@ -93,10 +93,10 @@ Schemi completi e prova interattiva su `/docs`. Se è impostata la variabile
 ### Regole sempre attive (fatti, non preferenze)
 
 - il ruolo del turno è fra i ruoli della persona; la competenza "required" è posseduta;
-- il turno è interamente dentro `availability` (null = sempre disponibile, `[]` = mai) e fuori da `unavailable`;
+- il turno è interamente dentro `availability` (null = sempre disponibile, `[]` = mai) e fuori da `unavailable`; con `settings.short_shift_min_minutes` > 0 (lo sceglie il titolare) chi è disponibile solo per una parte di un posto può prenderne la parte più lunga, se dura almeno tanto: vale la parte che copre, chi lo copre intero vince, e l'assegnazione esce con l'orario vero (`start`/`end`) e quello del posto (`slot_start`/`slot_end`);
 - niente turni sovrapposti, salvo `allow_overlap` (per tutti in `settings` o per persona);
 - riposo minimo **fra una giornata e la successiva** (`min_rest_minutes`, per tutti o per persona); pranzo e cena dello stesso giorno non ne sono soggetti;
-- al massimo `max_shifts_per_day` turni al giorno (default 2 = spezzato ammesso, con una piccola penalità; 1 per chi non lo fa);
+- al massimo `max_shifts_per_day` turni al giorno (default 2 = spezzato ammesso; 1 per chi non lo fa). `split_shift_weight` dice come lo vuole il titolare: positivo lo evita (default 30), 0 indifferente, negativo lo cerca;
 - i turni esistenti restano alla loro persona; `auto_assign: false` (tappabuchi) = mai assegnato dal motore.
 
 Se le regole `hard` non stanno insieme, il motore risolve di nuovo trattandole
@@ -209,7 +209,7 @@ funzioni del calendario qui sopra e:
 
 | Funzione | Effetto |
 |---|---|
-| `need(giorno, inizio, fine, ruolo, n, skill=None, skill_n=1, strength="required", mode="add")` | n persone in più (`add`) o in tutto (`set`) |
+| `need(giorno, inizio, fine, ruolo, n, skill=None, skill_n=1, strength="required", mode="add", weight=None)` | n persone in più (`add`) o in tutto (`set`); con `weight` sono posti «se possibile»: valgono quanto una preferenza di quel peso, vuoti non sono buchi (`optional` nell'anteprima, `optional: true` nelle assegnazioni) |
 | `close(giorno, start=None, end=None, role=None)` | nessuno serve (tutto il giorno, una fascia, un ruolo) |
 | `base(giorno, ruolo=None)` | fasce già calcolate (`start end role headcount skill`) |
 | `events_on(giorno)` | eventi di quel giorno |
@@ -222,6 +222,11 @@ regola) e finisce in `rule_errors`.
 for e in events:
     if e.kind == "evento" and e.guests:
         need(e.date, e.start or "19:00", e.end or "23:00", "Sala", ceil_div(e.guests, 15))
+
+# "il sabato sera un terzo cameriere, se c'è qualcuno libero"
+for d in dates:
+    if d.weekday() == 5:
+        need(d, "18:00", "23:00", "Sala", 1, weight=30)
 
 # "nei festivi siamo chiusi"
 for d in dates:
