@@ -23,6 +23,7 @@ preferenze fortissime: relaxed_hard=true e violations dice quali sono saltate.
 from __future__ import annotations
 
 import os
+import re
 import threading
 import time
 from collections import defaultdict
@@ -475,6 +476,13 @@ def _prepare(req: SolveRequest) -> _Ctx:
 
     short_min = req.settings.short_shift_min_minutes
     variants: list[tuple[_Shift, str]] = []
+    # Gli orari scritti nelle regole di una persona («il venerdì fino alle 22») sono punti dove un suo
+    # turno si può accorciare: il motore prova anche quelle parti, e le regole decidono.
+    cuts_of: dict[str, set[int]] = {}
+    for r in getattr(req, "rules", None) or []:
+        for who in r.about:
+            cuts_of.setdefault(who, set()).update(
+                int(h) * 60 + int(m) for h, m in re.findall(r"(?<!\d)([01]\d|2[0-3]):([0-5]\d)(?!\d)", r.code))
     for e in req.employees:
         roles = {_norm(r) for r in e.roles}
         skills = {_norm(k) for k in e.skills}
@@ -497,12 +505,24 @@ def _prepare(req: SolveRequest) -> _Ctx:
                 ctx.asked.add((i, e.id))
             # Disponibile solo per una parte del posto: può prenderne la parte più lunga, se il titolare
             # accetta turni accorciati (short_shift_min_minutes) e la parte dura abbastanza.
-            if fits and not ok and short_min and not s.pinned:
+            if not fits or not short_min or s.pinned:
+                continue
+            parts: list[tuple[int, int]] = []
+            if not ok:
                 piece = max(_pieces((s.start, s.end), avail, unavail), key=lambda p: p[1] - p[0], default=None)
-                if piece and short_min <= piece[1] - piece[0] < s.minutes:
-                    a, b = piece
+                if piece:
+                    parts.append(piece)
+            day0 = s.start - s.start % DAY
+            for c in sorted({day0 + m + k * DAY for m in cuts_of.get(e.id, ()) for k in (0, 1)}):
+                if s.start < c < s.end:
+                    for cand in ((s.start, c), (c, s.end)):
+                        if any(a <= cand[0] and cand[1] <= b for a, b in _pieces(cand, avail, unavail)):
+                            parts.append(cand)
+            for a, b in dict.fromkeys(parts):
+                if short_min <= b - a < s.minutes:
                     variants.append((replace(
-                        s, id=f"{s.id}~{e.id}", start=a, end=b, start_label=_label(a), end_label=_label(b),
+                        s, id=f"{s.id}~{e.id}" + ("" if len(parts) == 1 else f"~{_label(a)}-{_label(b)}"),
+                        start=a, end=b, start_label=_label(a), end_label=_label(b),
                         category="MORNING" if a % DAY < cutoff else "EVENING", parent=i, current=None, move_cost=0,
                     ), e.id))
     for v, eid in variants:
@@ -946,7 +966,8 @@ class _RuleApi:
 
 
 def _build_and_solve(req: SolveRequest, ctx: _Ctx, *, relax_hard: bool, check_mode: bool = False,
-                     time_limit: Optional[float] = None, exclude: Optional[list[dict]] = None):
+                     time_limit: Optional[float] = None, exclude: Optional[list[dict]] = None,
+                     keep: frozenset[str] = frozenset()):
     model = cp_model.CpModel()
     st = req.settings
     x: dict[tuple[int, str], cp_model.IntVar] = {}
@@ -1094,8 +1115,8 @@ def _build_and_solve(req: SolveRequest, ctx: _Ctx, *, relax_hard: bool, check_mo
     conds: list[_Cond] = []
     day_cache: dict = {}
     for rule in usable:
-        api = _RuleApi(ctx, model, x, by_emp, rule, relax_hard=relax_hard, check_mode=check_mode,
-                       conds=conds, penalties=penalties, day_cache=day_cache)
+        api = _RuleApi(ctx, model, x, by_emp, rule, relax_hard=relax_hard and rule.id not in keep,
+                       check_mode=check_mode, conds=conds, penalties=penalties, day_cache=day_cache)
         sandbox.run(rule.code, api.build())
 
     loads = [sum(x[(i, e)] for i in by_emp[e]) for e in ctx.emp_ids
@@ -1381,9 +1402,15 @@ def validate_rules(req: RulesValidateRequest) -> RulesValidateResponse:
     limit = float(os.environ.get("RULES_FEASIBILITY_SECONDS", "5"))
     _s, status, _x, _c, _e = _build_and_solve(sreq, ctx, relax_hard=False, time_limit=limit)
     if status == cp_model.INFEASIBLE:
-        solver, status, _x, conds, _e = _build_and_solve(sreq, ctx, relax_hard=True, time_limit=limit)
+        # Le regole in keep (le nuove) non si rompono: le altre da rompere sono quelle con cui
+        # si scontrano. Se nemmeno così si può, sono le nuove da sole a non potersi rispettare.
+        keep = frozenset(req.keep)
+        solver, status, _x, conds, _e = _build_and_solve(sreq, ctx, relax_hard=True, time_limit=limit, keep=keep)
         if status in (cp_model.OPTIMAL, cp_model.FEASIBLE):
             conflicts = [v for v in _violations(solver, conds) if v.severity == "hard"]
+        elif keep:
+            conflicts = [Violation(rule_id=r.id, label=r.label, severity="hard", detail="non si può rispettare")
+                         for r in req.rules if r.id in keep]
     return RulesValidateResponse(ok=not errors, rule_errors=errors, conditions=counts, conflicts=conflicts)
 
 

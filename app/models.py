@@ -519,6 +519,12 @@ class RulesValidateRequest(BaseModel):
     need_rules: list[NeedRule] = Field(default_factory=list)
     events: list[Event] = Field(default_factory=list)
     history: list[FixedAssignment] = Field(default_factory=list)
+    keep: list[str] = Field(
+        default_factory=list,
+        description="Regole da non rompere (le nuove): se le obbligatorie insieme non si possono rispettare, "
+        "conflicts dice quali delle altre si scontrano con queste; se sono queste da sole a non potersi "
+        "rispettare, conflicts sono queste.",
+    )
 
 
 class RulesValidateResponse(BaseModel):

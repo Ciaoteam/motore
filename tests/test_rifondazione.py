@@ -200,6 +200,20 @@ def test_validate_segnala_regole_obbligatorie_in_contrasto():
     assert res.ok and res.conflicts == []
 
 
+
+def test_validate_con_la_nuova_da_tenere_nomina_la_vecchia():
+    """Con keep = la regola nuova, il contrasto nomina sempre quella di prima; impossibile da sola = la nuova."""
+    base = {"week_start": MON, "employees": [emp("anna"), emp("bea")], "requirement_rules": GRID}
+    almeno = {"id": "nuova", "label": "Anna almeno 3 turni", "code": 'hard(works("anna") >= 3)', "about": ["anna"]}
+    massimo = {"id": "vecchia", "label": "Anna al massimo 2 turni", "code": 'hard(works("anna") <= 2)', "about": ["anna"]}
+    for order in ([almeno, massimo], [massimo, almeno]):
+        res = validate_rules(RulesValidateRequest.model_validate({**base, "rules": order, "keep": ["nuova"]}))
+        assert [c.rule_id for c in res.conflicts] == ["vecchia"]
+    troppo = {"id": "nuova", "label": "Anna 30 turni", "code": 'hard(works("anna") >= 30)', "about": ["anna"]}
+    res = validate_rules(RulesValidateRequest.model_validate({**base, "rules": [troppo, massimo], "keep": ["nuova"]}))
+    assert [c.rule_id for c in res.conflicts] == ["nuova"]
+
+
 # ── controllo del calendario attuale ────────────────────────────────────────
 
 

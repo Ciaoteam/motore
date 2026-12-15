@@ -56,6 +56,26 @@ def test_accorciato_anche_per_un_assenza_a_meta():
     assert (a.employee_id, a.start, a.end) == ("marco", "18:00", "22:00")
 
 
+def test_accorciato_per_una_regola_sull_orario():
+    """«Giulia il lunedì solo fino alle 22», detto come regola: fa 18-22 invece di lasciare il posto scoperto."""
+    rule = {"id": "fino22", "label": "Giulia il lunedì fino alle 22", "about": ["giulia"],
+            "code": 'hard(works("giulia", days=[0]) == works("giulia", days=[0], within="00:00-22:00"))'}
+    r = solve(req(employees=[emp("giulia")], requirements=[need(MON)], rules=[rule],
+                  settings={"short_shift_min_minutes": 180}))
+    a = r.assignments[0]
+    assert (a.employee_id, a.start, a.end, a.slot_start, a.slot_end) == ("giulia", "18:00", "22:00", "18:00", "23:00")
+    assert not r.unassigned_shift_ids and len(r.assignments) == 1
+
+
+def test_regola_sull_orario_non_accorcia_chi_puo_farlo_intero():
+    rule = {"id": "fino22", "label": "Giulia il lunedì fino alle 22", "about": ["giulia"],
+            "code": 'hard(works("giulia", days=[0]) == works("giulia", days=[0], within="00:00-22:00"))'}
+    r = solve(req(employees=[emp("giulia"), emp("bea")], requirements=[need(MON)], rules=[rule],
+                  settings={"short_shift_min_minutes": 180}))
+    a = r.assignments[0]
+    assert a.employee_id == "bea" and a.slot_start is None
+
+
 def test_le_regole_vedono_le_ore_vere_e_il_posto_coperto():
     rules = [{"id": "ore", "label": "ore", "code": 'hard(minutes("giulia") == 240)'},
              {"id": "cop", "label": "cop", "code": "for s in shifts_where():\n    hard(covered(s) == 1)"}]
