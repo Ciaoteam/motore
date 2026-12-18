@@ -644,6 +644,19 @@ class _RuleApi:
             raise sandbox.RuleRejected(f"filtri sconosciuti: {', '.join(sorted(bad))}")
         if (kw.get("start") is None) != (kw.get("end") is None):
             raise sandbox.RuleRejected("start ed end vanno indicati insieme")
+        # Dates come as ISO strings (YYYY-MM-DD) or as dates: always compared as dates. A string that is
+        # not a date is an error, never a filter that silently matches nothing.
+        def as_date(v):
+            if isinstance(v, date):
+                return v
+            try:
+                return date.fromisoformat(str(v))
+            except ValueError:
+                raise sandbox.RuleRejected(f"data non valida: {v!r} (scrivi YYYY-MM-DD)")
+        if kw.get("date") is not None:
+            kw = {**kw, "date": as_date(kw["date"])}
+        if kw.get("dates") is not None:
+            kw = {**kw, "dates": [as_date(v) for v in kw["dates"]]}
         w = kw.get("within")
         if w is not None:
             parts = str(w).replace("–", "-").split("-")
